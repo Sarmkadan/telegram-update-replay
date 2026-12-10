@@ -12,9 +12,13 @@ public class UpdateRecorderTests
     {
         public List<(Uri Uri, string Body, string? Secret)> Requests { get; } = [];
 
+        public byte[] LastBody { get; private set; } = [];
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            var raw = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(cancellationToken);
+            LastBody = raw;
+            var body = Encoding.UTF8.GetString(raw);
             var secret = request.Headers.TryGetValues("X-Telegram-Bot-Api-Secret-Token", out var v) ? v.Single() : null;
             Requests.Add((request.RequestUri!, body, secret));
             return respond(request);
@@ -123,5 +127,78 @@ public class UpdateRecorderTests
 
         Assert.Equal(502, context.Response.StatusCode);
         Assert.Equal(1, writer.Count);
+    }
+
+    [Fact]
+    public async Task LargeMultipartUpload_IsForwardedByteForByte_AndRecordedAsMetadataOnly()
+    {
+        var file = new byte[5 * 1024 * 1024];
+        new Random(7).NextBytes(file);
+        const string boundary = "----tg-replay-test";
+        var body = MultipartBody(boundary, file);
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"message_id":9}}""", Encoding.UTF8, "application/json"),
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/") };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var context = new DefaultHttpContext();
+        context.Request.Method = "POST";
+        context.Request.Path = "/bot111:SECRET/sendDocument";
+        context.Request.ContentType = "multipart/form-data; boundary=" + boundary;
+        context.Request.Body = new MemoryStream(body);
+        context.Request.ContentLength = body.Length;
+        context.Response.Body = new MemoryStream();
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal(body, upstream.LastBody);
+        var line = Assert.Single(sink.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        Assert.True(Encoding.UTF8.GetByteCount(line) < 10 * 1024);
+        Assert.DoesNotContain("SECRET", line, StringComparison.Ordinal);
+        var call = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal("sendDocument", call.Method);
+        Assert.Equal(42, call.Body["chat_id"]!.GetValue<long>());
+        Assert.Equal("big upload", call.Body["caption"]!.GetValue<string>());
+        Assert.Equal("big.bin", call.Body["document"]!["upload"]!.GetValue<string>());
+        Assert.Equal(file.Length, call.Body["document"]!["size"]!.GetValue<long>());
+        Assert.Equal(9, call.Response!["result"]!["message_id"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task NonJsonUpstreamResponse_IsForwardedButNotParsed()
+    {
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("<html>maintenance</html>", Encoding.UTF8, "text/html"),
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/") };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var context = Context("POST", "/bot111:SECRET/getMe", string.Empty, "application/x-www-form-urlencoded");
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal("<html>maintenance</html>", ResponseText(context));
+        var call = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal("getMe", call.Method);
+        Assert.Null(call.Response);
+    }
+
+    private static byte[] MultipartBody(string boundary, byte[] file)
+    {
+        var head = Encoding.UTF8.GetBytes(
+            $"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n42\r\n" +
+            $"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nbig upload\r\n" +
+            $"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"big.bin\"\r\n" +
+            "Content-Type: application/octet-stream\r\n\r\n");
+        var tail = Encoding.UTF8.GetBytes($"\r\n--{boundary}--\r\n");
+        return [.. head, .. file, .. tail];
     }
 }
