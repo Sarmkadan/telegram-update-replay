@@ -40,7 +40,7 @@ public sealed class FakeBotApi : IAsyncDisposable
     public IReadOnlyList<RecordedCall> Calls => Simulator.Calls;
 
     /// <summary>Gets the full URL of a method for the configured token.</summary>
-    public Uri MethodUri(string method) => new(BaseAddress, "bot" + Options.Token + "/" + method);
+    public Uri MethodUri(string method) => new(BaseAddress, "./bot" + Options.Token + "/" + method);
 
     /// <summary>Starts a server on a loopback port.</summary>
     public static async Task<FakeBotApi> StartAsync(FakeBotApiOptions? options = null, CancellationToken cancellationToken = default)

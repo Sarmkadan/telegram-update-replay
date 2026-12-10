@@ -142,7 +142,7 @@ public sealed partial class Sanitizer
                         Walk(array[i], parentKey);
                     }
                     else if (array[i] is JsonValue value && parentKey is not null && _options.IdFields.Contains(parentKey)
-                             && value.TryGetValue<long>(out var arrId))
+                             && CorpusEntry.TryGetInt64(value, out var arrId))
                     {
                         array[i] = MapId(arrId);
                     }
@@ -158,7 +158,7 @@ public sealed partial class Sanitizer
                    || (key == "id" && parentKey is not null && _options.IdContainers.Contains(parentKey));
         if (isId)
         {
-            if (value.TryGetValue<long>(out var id))
+            if (CorpusEntry.TryGetInt64(value, out var id))
             {
                 return MapId(id);
             }

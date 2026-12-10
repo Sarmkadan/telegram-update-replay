@@ -40,8 +40,9 @@ public static class BotRequestParser
         }
         else if (request.ContentLength is not 0 && IsJson(request.ContentType))
         {
-            var node = await JsonNode.ParseAsync(request.Body, cancellationToken: cancellationToken).ConfigureAwait(false);
-            if (node is JsonObject obj)
+            using var reader = new StreamReader(request.Body, leaveOpen: true);
+            var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text) && JsonNode.Parse(text) is JsonObject obj)
             {
                 foreach (var (key, value) in obj.ToList())
                 {

@@ -130,7 +130,7 @@ public sealed partial class UpdateRecorder
         var raw = new MemoryStream();
         await context.Request.Body.CopyToAsync(raw, context.RequestAborted).ConfigureAwait(false);
 
-        var target = new Uri(_options.ApiUpstream, "bot" + token + "/" + method + context.Request.QueryString.Value);
+        var target = new Uri(_options.ApiUpstream, "./bot" + token + "/" + method + context.Request.QueryString.Value);
         using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), target);
         if (raw.Length > 0)
         {

@@ -35,7 +35,7 @@ public sealed class CorpusEntry
     public JsonNode? Response { get; init; }
 
     /// <summary>Gets the <c>update_id</c> of an update entry, if present.</summary>
-    public long? UpdateId => Body["update_id"] is JsonValue v && v.TryGetValue<long>(out var id) ? id : null;
+    public long? UpdateId => TryGetInt64(Body["update_id"], out var id) ? id : null;
 
     /// <summary>Creates an update entry.</summary>
     public static CorpusEntry ForUpdate(JsonObject body, DateTimeOffset timestamp) =>
@@ -48,4 +48,13 @@ public sealed class CorpusEntry
     /// <summary>Returns a copy of this entry with a different body and response.</summary>
     public CorpusEntry With(JsonObject body, JsonNode? response) =>
         new() { Kind = Kind, Method = Method, Timestamp = Timestamp, Body = body, Response = response };
+
+    /// <summary>Reads an integral JSON number regardless of the CLR type backing the node.</summary>
+    internal static bool TryGetInt64(JsonNode? node, out long value)
+    {
+        value = 0;
+        return node is JsonValue v
+               && v.GetValueKind() == System.Text.Json.JsonValueKind.Number
+               && long.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out value);
+    }
 }
