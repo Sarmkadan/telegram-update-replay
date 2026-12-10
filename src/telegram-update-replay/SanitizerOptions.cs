@@ -47,4 +47,20 @@ public sealed class SanitizerOptions
     {
         "text", "caption", "query", "bio", "description",
     };
+
+    /// <summary>
+    /// Gets property names whose string value may embed user or chat ids as whole number tokens, such as
+    /// <c>ban:555000111</c> in callback data. Tokens equal to an id seen in the same JSON tree are replaced
+    /// with a pseudonym of the same length.
+    /// </summary>
+    public ISet<string> IdBearingFields { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "data", "callback_data", "start_param", "start_parameter",
+    };
+
+    /// <summary>
+    /// Gets or sets whether <c>latitude</c> and <c>longitude</c> of location objects are rounded to two decimal
+    /// places (roughly 1 km) instead of being kept at full precision. Off by default.
+    /// </summary>
+    public bool CoarsenLocations { get; set; }
 }

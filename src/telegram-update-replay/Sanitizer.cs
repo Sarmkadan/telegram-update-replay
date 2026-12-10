@@ -14,6 +14,7 @@ namespace TelegramUpdateReplay;
 public sealed partial class Sanitizer
 {
     private const long SupergroupBase = 1_000_000_000_000;
+    private const string UsernameAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
     private readonly SanitizerOptions _options;
     private readonly byte[] _key;
 
@@ -33,7 +34,7 @@ public sealed partial class Sanitizer
         if (entry.Response is not null)
         {
             response = entry.Response.DeepClone();
-            Walk(response, null);
+            Walk(response, null, CollectKnownIds(response));
         }
 
         return entry.With(body, response);
@@ -44,7 +45,7 @@ public sealed partial class Sanitizer
     {
         ArgumentNullException.ThrowIfNull(body);
         var copy = (JsonObject)body.DeepClone();
-        Walk(copy, null);
+        Walk(copy, null, CollectKnownIds(copy));
         return copy;
     }
 
@@ -72,17 +73,35 @@ public sealed partial class Sanitizer
     /// <summary>Maps a personal name to a pseudonym such as <c>Name_3fa9c2</c>.</summary>
     public string MapName(string name) => "Name_" + HashHex("name", name, 6);
 
-    /// <summary>Maps a username (with or without '@') to a pseudonym, preserving a trailing "bot" suffix.</summary>
+    /// <summary>
+    /// Maps a username (with or without '@') to a pseudonym of the same length, preserving a trailing "bot"
+    /// suffix. Same length keeps entity offsets valid when a mention is replaced inside text.
+    /// </summary>
     public string MapUsername(string username)
     {
         var at = username.StartsWith('@');
         var bare = at ? username[1..] : username;
-        var isBot = bare.EndsWith("bot", StringComparison.OrdinalIgnoreCase);
-        var mapped = "user_" + HashHex("username", bare.ToUpperInvariant(), 8) + (isBot ? "_bot" : string.Empty);
-        return at ? "@" + mapped : mapped;
+        var suffix = bare.Length >= 4 && bare.EndsWith("bot", StringComparison.OrdinalIgnoreCase) ? "_bot" : string.Empty;
+        var length = bare.Length - suffix.Length;
+        var bytes = HashBytes("username", bare.ToUpperInvariant(), length);
+        var sb = new StringBuilder(bare.Length + 1);
+        if (at)
+        {
+            sb.Append('@');
+        }
+
+        for (var i = 0; i < length; i++)
+        {
+            sb.Append(i < 5 ? "user_"[i] : UsernameAlphabet[bytes[i] % UsernameAlphabet.Length]);
+        }
+
+        return sb.Append(suffix).ToString();
     }
 
-    /// <summary>Maps a phone number to a fake number with the same digit count, keeping a leading '+'.</summary>
+    /// <summary>
+    /// Maps a phone number to a fake number with the same digit count. Separators, spaces and a leading '+' are
+    /// kept in place, so the result has the same length as the input.
+    /// </summary>
     public string MapPhone(string phone)
     {
         var digits = new string(phone.Where(char.IsAsciiDigit).ToArray());
@@ -92,17 +111,27 @@ public sealed partial class Sanitizer
         }
 
         var h = HashToUInt64("phone", digits);
-        var sb = new StringBuilder(digits.Length + 1);
-        if (phone.TrimStart().StartsWith('+'))
+        var sb = new StringBuilder(phone.Length);
+        var index = 0;
+        foreach (var c in phone)
         {
-            sb.Append('+');
-        }
+            if (!char.IsAsciiDigit(c))
+            {
+                sb.Append(c);
+                continue;
+            }
 
-        sb.Append('9');
-        for (var i = 1; i < digits.Length; i++)
-        {
-            sb.Append((char)('0' + (int)(h % 10)));
-            h = (h / 10) ^ (ulong)(i * 2654435761L);
+            if (index == 0)
+            {
+                sb.Append('9');
+            }
+            else
+            {
+                sb.Append((char)('0' + (int)(h % 10)));
+                h = (h / 10) ^ (ulong)(index * 2654435761L);
+            }
+
+            index++;
         }
 
         return sb.ToString();
@@ -111,7 +140,7 @@ public sealed partial class Sanitizer
     /// <summary>Maps a Telegram file id, unique id or file path to a stable fake identifier.</summary>
     public string MapFileId(string fileId) => "file_" + HashHex("file", fileId, 16);
 
-    private void Walk(JsonNode? node, string? parentKey)
+    private void Walk(JsonNode? node, string? parentKey, ISet<long> known)
     {
         switch (node)
         {
@@ -121,11 +150,11 @@ public sealed partial class Sanitizer
                     var child = obj[key];
                     if (child is JsonObject or JsonArray)
                     {
-                        Walk(child, key);
+                        Walk(child, key, known);
                     }
                     else if (child is JsonValue value)
                     {
-                        var replaced = Rewrite(key, parentKey, value);
+                        var replaced = Rewrite(key, parentKey, value, known);
                         if (replaced is not null)
                         {
                             obj[key] = replaced;
@@ -139,7 +168,7 @@ public sealed partial class Sanitizer
                 {
                     if (array[i] is JsonObject or JsonArray)
                     {
-                        Walk(array[i], parentKey);
+                        Walk(array[i], parentKey, known);
                     }
                     else if (array[i] is JsonValue value && parentKey is not null && _options.IdFields.Contains(parentKey)
                              && CorpusEntry.TryGetInt64(value, out var arrId))
@@ -152,7 +181,69 @@ public sealed partial class Sanitizer
         }
     }
 
-    private JsonNode? Rewrite(string key, string? parentKey, JsonValue value)
+    /// <summary>Collects every user or chat id in a tree, so that embedded copies of them can be replaced too.</summary>
+    private HashSet<long> CollectKnownIds(JsonNode? node)
+    {
+        var ids = new HashSet<long>();
+        CollectIds(node, null, ids);
+        return ids;
+    }
+
+    private void CollectIds(JsonNode? node, string? parentKey, ISet<long> ids)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                foreach (var (key, child) in obj)
+                {
+                    if (child is JsonValue value)
+                    {
+                        var isId = _options.IdFields.Contains(key)
+                                   || (key == "id" && parentKey is not null && _options.IdContainers.Contains(parentKey));
+                        if (isId && TryReadId(value, out var id))
+                        {
+                            ids.Add(id);
+                        }
+                    }
+                    else
+                    {
+                        CollectIds(child, key, ids);
+                    }
+                }
+
+                break;
+            case JsonArray array:
+                foreach (var item in array)
+                {
+                    if (item is JsonValue value)
+                    {
+                        if (parentKey is not null && _options.IdFields.Contains(parentKey) && TryReadId(value, out var id))
+                        {
+                            ids.Add(id);
+                        }
+                    }
+                    else
+                    {
+                        CollectIds(item, parentKey, ids);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static bool TryReadId(JsonValue value, out long id)
+    {
+        if (CorpusEntry.TryGetInt64(value, out id))
+        {
+            return true;
+        }
+
+        return value.TryGetValue<string>(out var text)
+               && long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out id);
+    }
+
+    private JsonNode? Rewrite(string key, string? parentKey, JsonValue value, ISet<long> known)
     {
         var isId = _options.IdFields.Contains(key)
                    || (key == "id" && parentKey is not null && _options.IdContainers.Contains(parentKey));
@@ -176,9 +267,20 @@ public sealed partial class Sanitizer
             return null;
         }
 
+        if (_options.CoarsenLocations && parentKey == "location" && (key == "latitude" || key == "longitude")
+            && value.TryGetValue<double>(out var coordinate))
+        {
+            return JsonValue.Create(Math.Round(coordinate, 2, MidpointRounding.AwayFromZero));
+        }
+
         if (!value.TryGetValue<string>(out var s))
         {
             return null;
+        }
+
+        if (key == "address" && (parentKey == "venue" || parentKey == "location"))
+        {
+            return MaskShape(s, "address");
         }
 
         if (_options.NameFields.Contains(key))
@@ -211,21 +313,93 @@ public sealed partial class Sanitizer
             return MapFileId(s);
         }
 
-        if (_options.ScrubText && _options.TextFields.Contains(key))
+        if (_options.IdBearingFields.Contains(key))
         {
-            var scrubbed = ScrubText(s);
+            var replaced = ReplaceKnownIds(s, known);
+            return replaced == s ? null : replaced;
+        }
+
+        if (_options.TextFields.Contains(key))
+        {
+            // Ids in the start payload are replaced before ScrubText, which would otherwise read them as phones.
+            var scrubbed = ReplaceStartPayloadIds(s, known);
+            if (_options.ScrubText)
+            {
+                scrubbed = ScrubText(scrubbed);
+            }
+
             return scrubbed == s ? null : scrubbed;
         }
 
         return null;
     }
 
-    /// <summary>Replaces phone numbers and @mentions in free text.</summary>
+    /// <summary>
+    /// Replaces phone numbers and @mentions in free text. Each replacement has the same UTF-16 length as the
+    /// original, so entity offsets and lengths stay valid.
+    /// </summary>
     public string ScrubText(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
         var result = PhoneRegex().Replace(text, m => MapPhone(m.Value));
         return MentionRegex().Replace(result, m => MapUsername(m.Value));
+    }
+
+    /// <summary>
+    /// Replaces each whole number token equal to a known id with a pseudonym of the same digit count. The
+    /// pseudonym is <see cref="MapId"/> truncated or zero-padded to fit, so it stays the same length.
+    /// </summary>
+    private string ReplaceKnownIds(string text, ISet<long> known)
+    {
+        if (known.Count == 0)
+        {
+            return text;
+        }
+
+        return KnownIdRegex().Replace(text, m =>
+        {
+            if (!long.TryParse(m.Value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var id)
+                || !known.Contains(id))
+            {
+                return m.Value;
+            }
+
+            var digitCount = m.Value.TrimStart('-').Length;
+            var mapped = MapId(id).ToString(CultureInfo.InvariantCulture).TrimStart('-');
+            var digits = mapped.Length >= digitCount ? mapped[..digitCount] : mapped.PadLeft(digitCount, '0');
+            return (id < 0 ? "-" : string.Empty) + digits;
+        });
+    }
+
+    private string ReplaceStartPayloadIds(string text, ISet<long> known) =>
+        StartPayloadRegex().Replace(text, m => m.Groups[1].Value + ReplaceKnownIds(m.Groups[2].Value, known));
+
+    /// <summary>
+    /// Replaces every letter and digit with a pseudonymous one of the same kind and case, keeping spaces and
+    /// punctuation. The result has the same length as the input.
+    /// </summary>
+    private string MaskShape(string text, string kind)
+    {
+        var bytes = HashBytes(kind, text, text.Length);
+        var sb = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (char.IsLetter(c))
+            {
+                sb.Append((char)((char.IsUpper(c) ? 'A' : 'a') + bytes[i] % 26));
+            }
+            else if (char.IsDigit(c))
+            {
+                sb.Append((char)('0' + bytes[i] % 10));
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
     }
 
     private ulong HashToUInt64(string kind, string value)
@@ -240,9 +414,29 @@ public sealed partial class Sanitizer
         return Convert.ToHexStringLower(hash)[..length];
     }
 
+    /// <summary>Returns <paramref name="count"/> keyed pseudorandom bytes, built from consecutive HMAC blocks.</summary>
+    private byte[] HashBytes(string kind, string value, int count)
+    {
+        var result = new byte[count];
+        for (var block = 0; block * 32 < count; block++)
+        {
+            var label = kind + ":" + block.ToString(CultureInfo.InvariantCulture) + ":" + value;
+            var hash = HMACSHA256.HashData(_key, Encoding.UTF8.GetBytes(label));
+            Array.Copy(hash, 0, result, block * 32, Math.Min(hash.Length, count - block * 32));
+        }
+
+        return result;
+    }
+
     [GeneratedRegex(@"(?<![\w+])\+?\d[\d\s\-()]{8,}\d")]
     private static partial Regex PhoneRegex();
 
     [GeneratedRegex(@"(?<![\w@])@[A-Za-z][A-Za-z0-9_]{3,31}")]
     private static partial Regex MentionRegex();
+
+    [GeneratedRegex(@"(?<![\p{L}\p{N}])-?\d+(?![\p{L}\p{N}])")]
+    private static partial Regex KnownIdRegex();
+
+    [GeneratedRegex(@"^(/start(?:@\w+)?\s+)(\S+)")]
+    private static partial Regex StartPayloadRegex();
 }

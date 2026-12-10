@@ -130,4 +130,153 @@ public class SanitizerTests
         Assert.EndsWith("_bot", sanitizer.MapUsername("ShopBot"), StringComparison.Ordinal);
         Assert.Equal(sanitizer.MapUsername("Anna_S"), sanitizer.MapUsername("anna_s"));
     }
+
+    [Fact]
+    public void ScrubText_KeepsUtf16LengthAndEntityOffsets()
+    {
+        var text = "Hi @anna_s, call +49 178 57 29 777 or Ärger 🙂 @shopbot now";
+        var sanitizer = new Sanitizer();
+
+        var result = sanitizer.ScrubText(text);
+
+        Assert.Equal(text.Length, result.Length);
+        Assert.Equal(sanitizer.MapUsername("@anna_s"), result.Substring(text.IndexOf("@anna_s", StringComparison.Ordinal), 7));
+        Assert.StartsWith("@", result.Substring(text.IndexOf("@shopbot", StringComparison.Ordinal), 8), StringComparison.Ordinal);
+        Assert.EndsWith("_bot", result.Substring(text.IndexOf("@shopbot", StringComparison.Ordinal), 8), StringComparison.Ordinal);
+        Assert.Contains("Ärger 🙂", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Sanitize_TextMentionEntity_OffsetsStillPointAtTheSameSpan()
+    {
+        var update = JsonNode.Parse("""
+            {"message":{"text":"Ping Anna and @anna_s about +49 178 57 29 777",
+             "entities":[
+               {"type":"text_mention","offset":5,"length":4,"user":{"id":555000111,"first_name":"Anna"}},
+               {"type":"mention","offset":14,"length":7}],
+             "from":{"id":555000111,"first_name":"Anna"}}}
+            """)!.AsObject();
+        var text = update["message"]!["text"]!.GetValue<string>();
+
+        var result = new Sanitizer().Sanitize(update);
+
+        var sanitized = result["message"]!["text"]!.GetValue<string>();
+        Assert.Equal(text.Length, sanitized.Length);
+        Assert.Equal("Anna", sanitized.Substring(5, 4));
+        Assert.StartsWith("@", sanitized.Substring(14, 7), StringComparison.Ordinal);
+        Assert.DoesNotContain("anna_s", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("57 29 777", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Sanitize_CallbackData_ReplacesEmbeddedKnownIdOnly()
+    {
+        var sanitizer = new Sanitizer();
+        var update = JsonNode.Parse("""
+            {"callback_query":{"from":{"id":555000111,"first_name":"Anna"},"data":"ban:555000111"},
+             "message":{"message_id":1,"text":"x"}}
+            """)!.AsObject();
+
+        var result = sanitizer.Sanitize(update);
+
+        var data = result["callback_query"]!["data"]!.GetValue<string>();
+        Assert.Equal("ban:" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture), data);
+    }
+
+    [Fact]
+    public void Sanitize_CallbackData_IgnoresIdsThatAreNotWholeTokensOrNotKnown()
+    {
+        var sanitizer = new Sanitizer();
+        var update = JsonNode.Parse("""
+            {"callback_query":{"from":{"id":555000111},"data":"x555000111y ban:5550001112 vote:777"}}
+            """)!.AsObject();
+
+        var result = sanitizer.Sanitize(update);
+
+        Assert.Equal("x555000111y ban:5550001112 vote:777", result["callback_query"]!["data"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Sanitize_CallbackData_KeepsLengthForIdsWithMoreDigitsThanPseudonyms()
+    {
+        var sanitizer = new Sanitizer();
+        var update = JsonNode.Parse("""
+            {"callback_query":{"from":{"id":5550001112},"data":"ban:5550001112"}}
+            """)!.AsObject();
+
+        var result = sanitizer.Sanitize(update);
+
+        var data = result["callback_query"]!["data"]!.GetValue<string>();
+        Assert.Equal("ban:5550001112".Length, data.Length);
+        Assert.StartsWith("ban:", data, StringComparison.Ordinal);
+        Assert.DoesNotContain("5550001112", data, StringComparison.Ordinal);
+        Assert.Equal(sanitizer.MapId(5_550_001_112).ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(10, '0')[..10], data[4..]);
+    }
+
+    [Fact]
+    public void Sanitize_StartParameter_ReplacesEmbeddedKnownIdAndKeepsLength()
+    {
+        var sanitizer = new Sanitizer();
+        var update = JsonNode.Parse("""
+            {"message":{"text":"/start ref_555000111","from":{"id":555000111}}}
+            """)!.AsObject();
+
+        var result = sanitizer.Sanitize(update);
+
+        var text = result["message"]!["text"]!.GetValue<string>();
+        Assert.Equal("/start ref_" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture), text);
+        Assert.Equal("/start ref_555000111".Length, text.Length);
+    }
+
+    [Fact]
+    public void Sanitize_Locations_AreCoarsenedOnlyWhenOptionIsOn()
+    {
+        var body = JsonNode.Parse("""
+            {"message":{"location":{"latitude":50.450123,"longitude":-30.523456},
+             "venue":{"title":"Shop","address":"Main St 5","location":{"latitude":50.4501,"longitude":30.5235}}}}
+            """)!.AsObject();
+
+        var kept = new Sanitizer().Sanitize(body);
+        var coarse = new Sanitizer(new SanitizerOptions { CoarsenLocations = true }).Sanitize(body);
+
+        Assert.Equal(50.450123, kept["message"]!["location"]!["latitude"]!.GetValue<double>());
+        Assert.Equal(50.45, coarse["message"]!["location"]!["latitude"]!.GetValue<double>());
+        Assert.Equal(-30.52, coarse["message"]!["location"]!["longitude"]!.GetValue<double>());
+        Assert.Equal(50.45, coarse["message"]!["venue"]!["location"]!["latitude"]!.GetValue<double>());
+        Assert.Equal(30.52, coarse["message"]!["venue"]!["location"]!["longitude"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public void Sanitize_VenueAddress_IsReplacedWithSameShapeAndLength()
+    {
+        var body = JsonNode.Parse("""
+            {"message":{"venue":{"title":"Shop","address":"Main St 5, Kyiv"}}}
+            """)!.AsObject();
+
+        var result = new Sanitizer().Sanitize(body);
+
+        var address = result["message"]!["venue"]!["address"]!.GetValue<string>();
+        Assert.Equal("Main St 5, Kyiv".Length, address.Length);
+        Assert.Equal(' ', address[4]);
+        Assert.True(char.IsAsciiDigit(address[8]));
+        Assert.Equal(", ", address.Substring(9, 2));
+        Assert.NotEqual("Main St 5, Kyiv", address);
+    }
+
+    [Fact]
+    public void Sanitize_UserAndUsersShared_IdsAreMapped()
+    {
+        var body = JsonNode.Parse("""
+            {"message":{"user_shared":{"request_id":1,"user_id":555000111},
+             "users_shared":{"request_id":2,"users":[{"user_id":555000222,"first_name":"Ben"}]}}}
+            """)!.AsObject();
+        var sanitizer = new Sanitizer();
+
+        var result = sanitizer.Sanitize(body);
+
+        Assert.Equal(sanitizer.MapId(555_000_111), result["message"]!["user_shared"]!["user_id"]!.GetValue<long>());
+        var shared = result["message"]!["users_shared"]!["users"]![0]!;
+        Assert.Equal(sanitizer.MapId(555_000_222), shared["user_id"]!.GetValue<long>());
+        Assert.StartsWith("Name_", shared["first_name"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
 }
