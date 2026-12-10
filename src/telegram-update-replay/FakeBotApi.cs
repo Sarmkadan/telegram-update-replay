@@ -1,0 +1,104 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace TelegramUpdateReplay;
+
+/// <summary>
+/// A loopback Kestrel server that speaks the Bot API at <c>{BaseAddress}bot{token}/{method}</c>, backed by
+/// <see cref="BotApiSimulator"/>. Point a bot's API base URL at <see cref="BaseAddress"/> to capture its calls.
+/// </summary>
+public sealed class FakeBotApi : IAsyncDisposable
+{
+    private readonly WebApplication _app;
+
+    private FakeBotApi(WebApplication app, BotApiSimulator simulator, FakeBotApiOptions options, Uri baseAddress)
+    {
+        _app = app;
+        Simulator = simulator;
+        Options = options;
+        BaseAddress = baseAddress;
+    }
+
+    /// <summary>Gets the simulator holding state and recorded calls.</summary>
+    public BotApiSimulator Simulator { get; }
+
+    /// <summary>Gets the options the server was started with.</summary>
+    public FakeBotApiOptions Options { get; }
+
+    /// <summary>Gets the server root, for example <c>http://127.0.0.1:53211/</c>.</summary>
+    public Uri BaseAddress { get; }
+
+    /// <summary>Gets recorded calls (shortcut for <see cref="BotApiSimulator.Calls"/>).</summary>
+    public IReadOnlyList<RecordedCall> Calls => Simulator.Calls;
+
+    /// <summary>Gets the full URL of a method for the configured token.</summary>
+    public Uri MethodUri(string method) => new(BaseAddress, "bot" + Options.Token + "/" + method);
+
+    /// <summary>Starts a server on a loopback port.</summary>
+    public static async Task<FakeBotApi> StartAsync(FakeBotApiOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options ??= new FakeBotApiOptions();
+        var simulator = new BotApiSimulator(options);
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, options.Port));
+        var app = builder.Build();
+        app.Map("/bot{token}/{method}", ctx => HandleAsync(ctx, simulator, options));
+        await app.StartAsync(cancellationToken).ConfigureAwait(false);
+
+        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        return new FakeBotApi(app, simulator, options, new Uri(address.TrimEnd('/') + "/"));
+    }
+
+    private static async Task HandleAsync(HttpContext context, BotApiSimulator simulator, FakeBotApiOptions options)
+    {
+        var token = context.Request.RouteValues["token"]?.ToString();
+        var method = context.Request.RouteValues["method"]?.ToString() ?? string.Empty;
+        if (!string.Equals(token, options.Token, StringComparison.Ordinal))
+        {
+            await WriteAsync(context, 401, new JsonObject { ["ok"] = false, ["error_code"] = 401, ["description"] = "Unauthorized" }).ConfigureAwait(false);
+            return;
+        }
+
+        JsonObject args;
+        try
+        {
+            args = await BotRequestParser.ParseAsync(context.Request, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            await WriteAsync(context, 400, new JsonObject { ["ok"] = false, ["error_code"] = 400, ["description"] = "Bad Request: can't parse JSON" }).ConfigureAwait(false);
+            return;
+        }
+
+        var (status, response) = await simulator.HandleAsync(method, args, context.RequestAborted).ConfigureAwait(false);
+        await WriteAsync(context, status, response).ConfigureAwait(false);
+    }
+
+    private static Task WriteAsync(HttpContext context, int status, JsonNode body)
+    {
+        context.Response.StatusCode = status;
+        context.Response.ContentType = "application/json";
+        if (status == 429 && body["parameters"]?["retry_after"] is { } retry)
+        {
+            context.Response.Headers.RetryAfter = retry.ToString();
+        }
+
+        return context.Response.WriteAsync(body.ToJsonString(), context.RequestAborted);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        await _app.StopAsync().ConfigureAwait(false);
+        await _app.DisposeAsync().ConfigureAwait(false);
+    }
+}

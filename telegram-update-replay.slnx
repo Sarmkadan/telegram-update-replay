@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/telegram-update-replay/">
+    <Project Path="src/telegram-update-replay/TelegramUpdateReplay.csproj" />
+  </Folder>
+  <Folder Name="/src/tg-replay/">
+    <Project Path="src/tg-replay/TgReplay.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/telegram-update-replay.Tests/">
+    <Project Path="tests/telegram-update-replay.Tests/TelegramUpdateReplay.Tests.csproj" />
+  </Folder>
+</Solution>
