@@ -1,0 +1,176 @@
+using System.Text.Json.Nodes;
+using TelegramUpdateReplay;
+
+namespace TelegramUpdateReplay.Tests;
+
+public class BotApiSimulatorTests
+{
+    private static JsonObject Args(string json) => JsonNode.Parse(json)!.AsObject();
+
+    [Fact]
+    public void SendMessage_ReturnsMessage_WithIdsContinuingAfterObservedUpdate()
+    {
+        var sim = new BotApiSimulator();
+        sim.ObserveUpdate(TestData.TextUpdate(1, 42, "hi", messageId: 100));
+
+        var call = sim.Handle("sendMessage", Args("""{"chat_id":42,"text":"hello"}"""));
+
+        Assert.True(call.Succeeded);
+        Assert.Equal(101, call.Response["result"]!["message_id"]!.GetValue<long>());
+        Assert.Equal("private", call.Response["result"]!["chat"]!["type"]!.GetValue<string>());
+        Assert.True(call.Response["result"]!["from"]!["is_bot"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData("""{"text":"x"}""", "chat_id is empty")]
+    [InlineData("""{"chat_id":1,"text":""}""", "message text is empty")]
+    public void SendMessage_InvalidArguments_Returns400(string json, string expected)
+    {
+        var call = new BotApiSimulator().Handle("sendMessage", Args(json));
+
+        Assert.Equal(400, call.StatusCode);
+        Assert.False(call.Response["ok"]!.GetValue<bool>());
+        Assert.Contains(expected, call.Response["description"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SendMessage_TooLongText_Returns400()
+    {
+        var call = new BotApiSimulator().Handle("sendMessage", new JsonObject { ["chat_id"] = 1, ["text"] = new string('a', 4097) });
+
+        Assert.Equal("Bad Request: message is too long", call.Response["description"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void EditMessageText_SameContent_ReturnsNotModified_ChangedContentSucceeds()
+    {
+        var sim = new BotApiSimulator();
+        var sent = sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"one"}"""));
+        var id = sent.Response["result"]!["message_id"]!.GetValue<long>();
+
+        var same = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["text"] = "one" });
+        var changed = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["text"] = "two" });
+
+        Assert.Equal(400, same.StatusCode);
+        Assert.Contains("message is not modified", same.Response["description"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.True(changed.Succeeded);
+        Assert.Equal("two", changed.Response["result"]!["text"]!.GetValue<string>());
+        Assert.NotNull(changed.Response["result"]!["edit_date"]);
+    }
+
+    [Fact]
+    public void EditMessageText_UnknownMessage_Returns400()
+    {
+        var call = new BotApiSimulator().Handle("editMessageText", Args("""{"chat_id":5,"message_id":99,"text":"x"}"""));
+
+        Assert.Equal("Bad Request: message to edit not found", call.Response["description"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void DeleteMessage_Twice_SecondFails()
+    {
+        var sim = new BotApiSimulator();
+        sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"x"}"""));
+
+        Assert.True(sim.Handle("deleteMessage", Args("""{"chat_id":5,"message_id":1}""")).Succeeded);
+        Assert.Equal(400, sim.Handle("deleteMessage", Args("""{"chat_id":5,"message_id":1}""")).StatusCode);
+    }
+
+    [Fact]
+    public void AnswerCallbackQuery_SameIdTwice_SecondIsRejected()
+    {
+        var sim = new BotApiSimulator();
+
+        Assert.True(sim.Handle("answerCallbackQuery", Args("""{"callback_query_id":"q1","text":"ok"}""")).Succeeded);
+        Assert.Equal(400, sim.Handle("answerCallbackQuery", Args("""{"callback_query_id":"q1"}""")).StatusCode);
+    }
+
+    [Fact]
+    public void GetFile_ReturnsDeterministicPath()
+    {
+        var sim = new BotApiSimulator();
+
+        var a = sim.Handle("getFile", Args("""{"file_id":"abc"}"""));
+        var b = sim.Handle("getFile", Args("""{"file_id":"abc"}"""));
+
+        Assert.True(a.Succeeded);
+        Assert.Equal(a.Response["result"]!["file_path"]!.GetValue<string>(), b.Response["result"]!["file_path"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void SendPhoto_RegistersMediaMessage_CaptionEditable()
+    {
+        var sim = new BotApiSimulator();
+        var sent = sim.Handle("sendPhoto", Args("""{"chat_id":-1001,"photo":"AgAC","caption":"pic"}"""));
+        var id = sent.Response["result"]!["message_id"]!.GetValue<long>();
+
+        var editText = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = -1001, ["message_id"] = id, ["text"] = "t" });
+        var editCaption = sim.Handle("editMessageCaption", new JsonObject { ["chat_id"] = -1001, ["message_id"] = id, ["caption"] = "new" });
+
+        Assert.Equal("AgAC", sent.Response["result"]!["photo"]![0]!["file_id"]!.GetValue<string>());
+        Assert.Equal("supergroup", sent.Response["result"]!["chat"]!["type"]!.GetValue<string>());
+        Assert.Contains("no text in the message", editText.Response["description"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.True(editCaption.Succeeded);
+    }
+
+    [Fact]
+    public void UnknownMethod_Returns404()
+    {
+        Assert.Equal(404, new BotApiSimulator().Handle("sendTelepathy", []).StatusCode);
+    }
+
+    [Fact]
+    public void RateLimitEveryN_RejectsEveryNthCallWithRetryAfter()
+    {
+        var sim = new BotApiSimulator(new FakeBotApiOptions { RateLimitEveryN = 3, RetryAfterSeconds = 7 });
+
+        var calls = Enumerable.Range(0, 6).Select(_ => sim.Handle("getMe", [])).ToList();
+
+        Assert.Equal([false, false, true, false, false, true], calls.Select(c => c.RateLimited));
+        Assert.Equal(7, calls[2].Response["parameters"]!["retry_after"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void CustomHandler_OverridesBuiltInResult()
+    {
+        var sim = new BotApiSimulator();
+        sim.SetHandler("getChat", args => new JsonObject { ["id"] = args["chat_id"]!.DeepClone(), ["title"] = "Custom" });
+
+        var call = sim.Handle("getchat", Args("""{"chat_id":-5}"""));
+
+        Assert.Equal("Custom", call.Response["result"]!["title"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task GetUpdates_OffsetConfirmsAndRemovesEarlierUpdates()
+    {
+        var sim = new BotApiSimulator();
+        sim.EnqueueUpdate(TestData.TextUpdate(1, 42, "a"));
+        sim.EnqueueUpdate(TestData.TextUpdate(2, 42, "b"));
+
+        var (_, first) = await sim.HandleAsync("getUpdates", []);
+        var (_, again) = await sim.HandleAsync("getUpdates", Args("""{"offset":2}"""));
+        var (_, empty) = await sim.HandleAsync("getUpdates", Args("""{"offset":3}"""));
+
+        Assert.Equal(2, first["result"]!.AsArray().Count);
+        Assert.Equal(2, Assert.Single(again["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+        Assert.Empty(empty["result"]!.AsArray());
+        Assert.Equal(0, sim.PendingUpdates);
+        Assert.Equal(3, sim.ConfirmedOffset);
+        Assert.Empty(sim.Calls);
+    }
+
+    [Fact]
+    public async Task GetUpdates_LongPoll_WakesWhenUpdateArrives()
+    {
+        var sim = new BotApiSimulator();
+        var poll = sim.HandleAsync("getUpdates", Args("""{"timeout":10}"""));
+
+        await Task.Delay(50);
+        Assert.False(poll.IsCompleted);
+        sim.EnqueueUpdate(TestData.TextUpdate(9, 42, "late"));
+        var (_, response) = await poll.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(9, Assert.Single(response["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+    }
+}
