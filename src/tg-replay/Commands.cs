@@ -19,7 +19,7 @@ internal static class Commands
                         [--secret-token VALUE] [--ignore field]... [--unordered]
                         [--chaos-duplicate 0.1] [--chaos-reorder 0.1] [--chaos-429 5] [--retry-after 1] [--seed 1]
 
-        Exit codes: 0 success, 1 golden mismatch or delivery failure, 2 usage error.
+        Exit codes: 0 success, 1 golden mismatch or delivery failure, 2 usage error, 130 cancelled, 70 internal error.
         """;
 
     public static async Task<int> RecordAsync(CliArguments args, TextWriter output, CancellationToken cancellationToken)
