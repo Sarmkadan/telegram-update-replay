@@ -7,7 +7,7 @@ internal static class Cli
     {
         try
         {
-            var args = CliArguments.Parse(argv, "no-text-scrub", "unordered", "help");
+            var args = CliArguments.Parse(argv, "no-text-scrub", "unordered", "overwrite-expected", "help");
             switch (args.Command)
             {
                 case "record":

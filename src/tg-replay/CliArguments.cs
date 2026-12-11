@@ -21,7 +21,7 @@ internal sealed class CliArguments
         ["run"] =
         [
             "webhook", "expect", "save", "api-port", "token", "speed", "max-gap", "settle", "secret-token", "ignore",
-            "unordered", "chaos-duplicate", "chaos-reorder", "chaos-429", "retry-after", "seed", "help",
+            "unordered", "overwrite-expected", "chaos-duplicate", "chaos-reorder", "chaos-429", "retry-after", "seed", "help",
         ],
     };
 

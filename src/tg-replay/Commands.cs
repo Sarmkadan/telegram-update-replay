@@ -16,7 +16,7 @@ internal static class Commands
           tg-replay sanitize in.jsonl out.jsonl [--salt-file PATH | --salt SECRET] [--keep-id 123456] [--no-text-scrub]
           tg-replay run corpus.jsonl [--webhook URL | (long-poll by default)] [--expect expected.jsonl] [--save actual.jsonl]
                         [--api-port 8081] [--token 123456:TEST-TOKEN] [--speed 0] [--max-gap 5] [--settle 0.5]
-                        [--secret-token VALUE] [--ignore field]... [--unordered]
+                        [--secret-token VALUE] [--ignore field]... [--unordered] [--overwrite-expected]
                         [--chaos-duplicate 0.1] [--chaos-reorder 0.1] [--chaos-429 5] [--retry-after 1] [--seed 1]
 
         Exit codes: 0 success, 1 golden mismatch or delivery failure, 2 usage error, 130 cancelled, 70 internal error.
@@ -137,8 +137,14 @@ internal static class Commands
             throw new UsageException("run needs exactly one corpus file.");
         }
 
+        RejectOverwritingExpected(args);
         var replay = BuildReplayOptions(args);
         var corpus = CorpusFile.ReadFile(args.Positionals[0]);
+        if (!corpus.Any(e => e.Kind == EntryKind.Update))
+        {
+            throw new UsageException("corpus contains no update entries");
+        }
+
         var apiOptions = ReplaySession.CreateApiOptions(replay, new FakeBotApiOptions
         {
             Port = args.GetInt("api-port", 8081),
@@ -151,9 +157,13 @@ internal static class Commands
         var result = await session.RunAsync(corpus, cancellationToken).ConfigureAwait(false);
         await output.WriteLineAsync($"Delivered {result.Deliveries.Count} update(s), {result.FailedDeliveries} failed; bot made {result.Calls.Count} call(s).").ConfigureAwait(false);
 
+        // Read the golden file before --save may overwrite it.
+        IReadOnlyList<CorpusEntry> expected = args.Get("expect") is { } goldenPath ? CorpusFile.ReadFile(goldenPath) : [];
+
         if (args.Get("save") is { } savePath)
         {
-            CorpusFile.WriteFile(savePath, result.Calls.Select(c => c.ToCorpusEntry()));
+            // Rejected (429) calls never reached the bot logic, so they do not belong in a golden file.
+            CorpusFile.WriteFile(savePath, result.Calls.Where(c => !c.RateLimited).Select(c => c.ToCorpusEntry()));
             await output.WriteLineAsync($"Saved calls to {savePath}").ConfigureAwait(false);
         }
 
@@ -171,7 +181,7 @@ internal static class Commands
                 diffOptions.IgnoredFields.Add(field);
             }
 
-            var diff = GoldenDiff.Compare(CorpusFile.ReadFile(expectPath), result.Calls, diffOptions);
+            var diff = GoldenDiff.Compare(expected, result.Calls, diffOptions);
             await output.WriteLineAsync(GoldenDiff.Format(diff)).ConfigureAwait(false);
             if (!diff.IsMatch)
             {
@@ -180,6 +190,23 @@ internal static class Commands
         }
 
         return exitCode;
+    }
+
+    /// <summary>Refuses <c>--save</c> onto the <c>--expect</c> file unless <c>--overwrite-expected</c> is given, so a golden file cannot be replaced by the run it is supposed to check.</summary>
+    private static void RejectOverwritingExpected(CliArguments args)
+    {
+        if (args.Get("save") is not { } savePath || args.Get("expect") is not { } expectPath)
+        {
+            return;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(Path.GetFullPath(savePath), Path.GetFullPath(expectPath), comparison)
+            && File.Exists(expectPath)
+            && !args.GetSwitch("overwrite-expected"))
+        {
+            throw new UsageException("--save and --expect name the same existing file; pass --overwrite-expected to replace the golden file.");
+        }
     }
 
     internal static ReplayOptions BuildReplayOptions(CliArguments args)

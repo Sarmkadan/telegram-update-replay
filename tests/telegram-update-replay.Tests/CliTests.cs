@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using TelegramUpdateReplay;
@@ -293,6 +296,111 @@ public sealed class CliTests : IDisposable
         Assert.Equal(2, code);
         Assert.StartsWith("error:", err.ToString(), StringComparison.Ordinal);
         Assert.Contains("must be different", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Run_CorpusWithoutUpdates_IsUsageError()
+    {
+        var input = WriteCallCorpus("calls.jsonl");
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["run", input, "--settle", "0"], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.Contains("no update entries", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Run_SaveAndExpectNamingSameExistingFile_IsUsageError_AndFileIsKept()
+    {
+        var corpus = Path.Combine(_dir, "corpus.jsonl");
+        CorpusFile.WriteFile(corpus, [TestData.Update(1, "hi")]);
+        var golden = Path.Combine(_dir, "golden.jsonl");
+        await File.WriteAllTextAsync(golden, "KEEP");
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["run", corpus, "--settle", "0", "--save", golden, "--expect", golden], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.Contains("--overwrite-expected", err.ToString(), StringComparison.Ordinal);
+        Assert.Equal("KEEP", await File.ReadAllTextAsync(golden));
+    }
+
+    [Fact]
+    public async Task Run_SaveAfterRateLimitChaos_OmitsRejectedCalls()
+    {
+        var corpus = Path.Combine(_dir, "corpus.jsonl");
+        CorpusFile.WriteFile(corpus, [TestData.Update(1, "a"), TestData.Update(2, "b"), TestData.Update(3, "c")]);
+        var saved = Path.Combine(_dir, "saved.jsonl");
+        var port = FreePort();
+        using var cts = new CancellationTokenSource();
+        var bot = RunSendOnlyBotAsync(new Uri($"http://127.0.0.1:{port}/bot123456:TEST-TOKEN/"), cts.Token);
+
+        // Every 2nd call is rejected with 429; the bot retries, so three sendMessage calls succeed.
+        var code = await Cli.RunAsync(
+            ["run", corpus, "--settle", "0", "--api-port", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--chaos-429", "2", "--save", saved],
+            TextWriter.Null, TextWriter.Null, CancellationToken.None);
+        await cts.CancelAsync();
+        await bot;
+
+        Assert.Equal(0, code);
+        var entries = CorpusFile.ReadFile(saved);
+        Assert.Equal(3, entries.Count);
+        Assert.All(entries, e => Assert.NotEqual(429, e.Response?["error_code"]?.GetValue<int>()));
+    }
+
+    private static int FreePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            return ((IPEndPoint)listener.LocalEndpoint).Port;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>Long-polls getUpdates and answers each update with sendMessage, retrying on 429, until cancelled.</summary>
+    private static async Task RunSendOnlyBotAsync(Uri baseUri, CancellationToken cancellationToken)
+    {
+        using var client = new HttpClient();
+        long offset = 0;
+        try
+        {
+            while (true)
+            {
+                string response;
+                try
+                {
+                    response = await client.GetStringAsync(new Uri(baseUri, $"getUpdates?timeout=1&offset={offset}"), cancellationToken);
+                }
+                catch (HttpRequestException)
+                {
+                    await Task.Delay(20, cancellationToken); // API not listening yet
+                    continue;
+                }
+
+                foreach (var update in JsonNode.Parse(response)!["result"]!.AsArray())
+                {
+                    offset = update!["update_id"]!.GetValue<long>() + 1;
+                    while (true)
+                    {
+                        using var content = new StringContent(new JsonObject { ["chat_id"] = 42, ["text"] = "ok" }.ToJsonString(), Encoding.UTF8, "application/json");
+                        using var sent = await client.PostAsync(new Uri(baseUri, "sendMessage"), content, cancellationToken);
+                        if (sent.StatusCode != (HttpStatusCode)429)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private string WriteCallCorpus(string name)
