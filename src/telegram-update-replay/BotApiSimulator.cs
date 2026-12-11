@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 
 namespace TelegramUpdateReplay;
@@ -372,7 +373,7 @@ public sealed class BotApiSimulator
         var file = new JsonObject
         {
             ["file_id"] = fileId,
-            ["file_unique_id"] = "u" + fileId.GetHashCode(StringComparison.Ordinal).ToString("x8", CultureInfo.InvariantCulture),
+            ["file_unique_id"] = StableUniqueId(fileId),
             ["file_size"] = source is JsonObject upload ? upload["size"]?.DeepClone() : 0,
         };
         var message = NewMessage(args, now);
@@ -469,7 +470,7 @@ public sealed class BotApiSimulator
         }
 
         var fileId = args["file_id"]!.ToString();
-        var unique = "u" + fileId.GetHashCode(StringComparison.Ordinal).ToString("x8", CultureInfo.InvariantCulture);
+        var unique = StableUniqueId(fileId);
         return (200, Ok(new JsonObject
         {
             ["file_id"] = fileId,
@@ -579,6 +580,18 @@ public sealed class BotApiSimulator
     }
 
     private static string Key(JsonNode chatId, JsonNode messageId) => chatId.ToString() + ":" + messageId.ToString();
+
+    // string.GetHashCode is randomised per process, so it cannot be used for values that appear in golden files.
+    private static string StableUniqueId(string fileId)
+    {
+        var hash = 2166136261u;
+        foreach (var b in Encoding.UTF8.GetBytes(fileId))
+        {
+            hash = unchecked((hash ^ b) * 16777619u);
+        }
+
+        return "u" + hash.ToString("x8", CultureInfo.InvariantCulture);
+    }
 
     private static void CopyIfPresent(JsonObject from, JsonObject to, string field)
     {

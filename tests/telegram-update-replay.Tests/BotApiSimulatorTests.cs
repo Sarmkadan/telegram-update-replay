@@ -98,6 +98,44 @@ public class BotApiSimulatorTests
     }
 
     [Fact]
+    public void GetFile_UniqueIdAndPath_AreStableAcrossProcesses()
+    {
+        // FNV-1a 32-bit of "abc" is 0x1a47e90b; this must not depend on per-process string hashing.
+        var call = new BotApiSimulator().Handle("getFile", Args("""{"file_id":"abc"}"""));
+
+        Assert.Equal("u1a47e90b", call.Response["result"]!["file_unique_id"]!.GetValue<string>());
+        Assert.Equal("files/u1a47e90b", call.Response["result"]!["file_path"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void GetFile_SingleCharVector()
+    {
+        var call = new BotApiSimulator().Handle("getFile", Args("""{"file_id":"a"}"""));
+
+        Assert.Equal("ue40c292c", call.Response["result"]!["file_unique_id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void SendPhoto_FileUniqueId_MatchesGetFile()
+    {
+        var sim = new BotApiSimulator();
+        var sent = sim.Handle("sendPhoto", Args("""{"chat_id":42,"photo":"abc"}"""));
+
+        Assert.Equal("u1a47e90b", sent.Response["result"]!["photo"]![0]!["file_unique_id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void SendDocument_NonAsciiFileId_IsHashedAsUtf8()
+    {
+        var first = new BotApiSimulator().Handle("sendDocument", Args("""{"chat_id":42,"document":"файл"}"""));
+        var second = new BotApiSimulator().Handle("sendDocument", Args("""{"chat_id":42,"document":"файл"}"""));
+
+        var id = first.Response["result"]!["document"]!["file_unique_id"]!.GetValue<string>();
+        Assert.Matches("^u[0-9a-f]{8}$", id);
+        Assert.Equal(id, second.Response["result"]!["document"]!["file_unique_id"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void SendPhoto_RegistersMediaMessage_CaptionEditable()
     {
         var sim = new BotApiSimulator();
