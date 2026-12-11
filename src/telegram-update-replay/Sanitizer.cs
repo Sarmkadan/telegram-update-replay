@@ -14,6 +14,11 @@ namespace TelegramUpdateReplay;
 public sealed partial class Sanitizer
 {
     private const long SupergroupBase = 1_000_000_000_000;
+    private const long UserPseudonymBase = 10_000_000_000;
+    private const long BasicGroupPseudonymBase = 200_000_000_000;
+    private const ulong BasicGroupPseudonymSpan = 700_000_000_000;
+    private const long SupergroupPseudonymOffset = 10_000_000_000;
+    private const ulong IdPseudonymSpan = 1UL << 44;
     private const string UsernameAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
     private readonly SanitizerOptions _options;
     private readonly byte[] _key;
@@ -52,7 +57,11 @@ public sealed partial class Sanitizer
     /// <summary>Sanitises every entry of a corpus.</summary>
     public IEnumerable<CorpusEntry> SanitizeAll(IEnumerable<CorpusEntry> entries) => entries.Select(Sanitize);
 
-    /// <summary>Maps a user or chat id to a stable pseudonymous id of the same kind (user, group, supergroup).</summary>
+    /// <summary>
+    /// Maps a user or chat id to a stable pseudonymous id of the same kind. Users map to positive ids below 2^53,
+    /// basic groups to ids in [-9·10^11, -2·10^11] that never start with "-100", and supergroups and channels to
+    /// ids at or below -10^12 that stay above -2^53. A pseudonym equal to a preserved id is re-hashed.
+    /// </summary>
     public long MapId(long id)
     {
         if (id == 0 || _options.PreservedIds.Contains(id))
@@ -60,14 +69,31 @@ public sealed partial class Sanitizer
             return id;
         }
 
-        var h = HashToUInt64("id", id.ToString(CultureInfo.InvariantCulture));
+        var input = id.ToString(CultureInfo.InvariantCulture);
+        for (var attempt = 0; ; attempt++)
+        {
+            var label = attempt == 0 ? input : input + "#" + attempt.ToString(CultureInfo.InvariantCulture);
+            var mapped = PseudonymFor(id, HashToUInt64("id", label));
+            if (!_options.PreservedIds.Contains(mapped))
+            {
+                return mapped;
+            }
+        }
+    }
+
+    private static long PseudonymFor(long id, ulong h)
+    {
         if (id <= -SupergroupBase)
         {
-            return -(SupergroupBase + (long)(h % 9_000_000_000UL) + 1_000_000_000L);
+            return -(SupergroupBase + SupergroupPseudonymOffset + (long)(h % IdPseudonymSpan));
         }
 
-        var mapped = (long)(h % 900_000_000UL) + 100_000_000L;
-        return id < 0 ? -mapped : mapped;
+        if (id < 0)
+        {
+            return -(BasicGroupPseudonymBase + (long)(h % BasicGroupPseudonymSpan));
+        }
+
+        return UserPseudonymBase + (long)(h % IdPseudonymSpan);
     }
 
     /// <summary>Maps a personal name to a pseudonym such as <c>Name_3fa9c2</c>.</summary>

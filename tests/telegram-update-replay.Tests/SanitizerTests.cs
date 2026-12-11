@@ -180,7 +180,7 @@ public class SanitizerTests
         var result = sanitizer.Sanitize(update);
 
         var data = result["callback_query"]!["data"]!.GetValue<string>();
-        Assert.Equal("ban:" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture), data);
+        Assert.Equal("ban:" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture)[..9], data);
     }
 
     [Fact]
@@ -224,7 +224,7 @@ public class SanitizerTests
         var result = sanitizer.Sanitize(update);
 
         var text = result["message"]!["text"]!.GetValue<string>();
-        Assert.Equal("/start ref_" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture), text);
+        Assert.Equal("/start ref_" + sanitizer.MapId(555_000_111).ToString(System.Globalization.CultureInfo.InvariantCulture)[..9], text);
         Assert.Equal("/start ref_555000111".Length, text.Length);
     }
 
@@ -261,6 +261,76 @@ public class SanitizerTests
         Assert.True(char.IsAsciiDigit(address[8]));
         Assert.Equal(", ", address.Substring(9, 2));
         Assert.NotEqual("Main St 5, Kyiv", address);
+    }
+
+    [Fact]
+    public void MapId_TwoHundredThousandSequentialUsers_NoCollisions()
+    {
+        var sanitizer = new Sanitizer();
+
+        var pseudonyms = Enumerable.Range(0, 200_000).Select(i => sanitizer.MapId(5_000_000_000L + i)).ToHashSet();
+
+        Assert.Equal(200_000, pseudonyms.Count);
+    }
+
+    [Fact]
+    public void MapId_HundredThousandSupergroups_NoCollisions()
+    {
+        var sanitizer = new Sanitizer();
+
+        var pseudonyms = Enumerable.Range(0, 100_000).Select(i => sanitizer.MapId(-1_001_000_000_000L - i)).ToHashSet();
+
+        Assert.Equal(100_000, pseudonyms.Count);
+    }
+
+    [Theory]
+    [InlineData(12345, 10_000_000_000L, 9_007_199_254_740_991L)]
+    [InlineData(-4567890, -900_000_000_000L, -200_000_000_000L)]
+    [InlineData(-1001234567890, -9_007_199_254_740_991L, -1_010_000_000_000L)]
+    public void MapId_Ranges(long id, long minInclusive, long maxInclusive)
+    {
+        var mapped = new Sanitizer().MapId(id);
+
+        Assert.InRange(mapped, minInclusive, maxInclusive);
+    }
+
+    [Fact]
+    public void MapId_BasicGroupPseudonym_NeverLooksLikeSupergroup()
+    {
+        var sanitizer = new Sanitizer();
+
+        for (long id = -1; id >= -10_000; id--)
+        {
+            var text = sanitizer.MapId(id).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.False(text.StartsWith("-100", StringComparison.Ordinal), $"basic group {id} mapped to {text}");
+        }
+    }
+
+    [Fact]
+    public void MapId_NeverReturnsAPreservedId()
+    {
+        const long userId = 12345;
+        var unpreserved = new Sanitizer(new SanitizerOptions { Salt = "s" });
+        var pseudonym = unpreserved.MapId(userId);
+
+        var options = new SanitizerOptions { Salt = "s" };
+        options.PreservedIds.Add(pseudonym);
+        var preserving = new Sanitizer(options);
+
+        Assert.NotEqual(pseudonym, preserving.MapId(userId));
+        Assert.Equal(pseudonym, preserving.MapId(pseudonym));
+    }
+
+    [Fact]
+    public void MapId_IsDeterministicAcrossInstances()
+    {
+        var first = new Sanitizer(new SanitizerOptions { Salt = "s" });
+        var second = new Sanitizer(new SanitizerOptions { Salt = "s" });
+
+        foreach (var id in new long[] { 1, 777, 5_000_000_000, -4567890, -1001234567890 })
+        {
+            Assert.Equal(first.MapId(id), second.MapId(id));
+        }
     }
 
     [Fact]
