@@ -38,7 +38,8 @@ public static class CorpusFile
         }
 
         // The default encoder escapes all non-ASCII and '<', '>', '&', '\''. Decode those back to characters because the
-        // file is never embedded in HTML. Escapes stay for control characters, U+2028/U+2029 and unpaired surrogates.
+        // file is never embedded in HTML. Escapes stay for control characters, U+2028/U+2029, unpaired surrogates, and
+        // '"' and '\' (decoding them would produce invalid JSON).
         return EscapeSequence.Replace(obj.ToJsonString(), DecodeReadableEscape);
     }
 
@@ -54,7 +55,7 @@ public static class CorpusFile
         if (match.Groups["unit"].Success)
         {
             var c = (char)Convert.ToInt32(match.Groups["unit"].Value, 16);
-            if (!char.IsControl(c) && !char.IsSurrogate(c) && c is not ('\u2028' or '\u2029'))
+            if (!char.IsControl(c) && !char.IsSurrogate(c) && c is not ('\u2028' or '\u2029' or '"' or '\\'))
             {
                 return c.ToString();
             }
