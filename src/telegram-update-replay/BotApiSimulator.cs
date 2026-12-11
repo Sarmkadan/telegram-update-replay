@@ -26,13 +26,16 @@ public sealed class BotApiSimulator
     private readonly HashSet<string> _answeredQueries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Func<JsonObject, JsonNode>> _handlers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<int> _forcedRateLimits = new();
-    private readonly List<JsonObject> _updates = [];
+    private readonly List<QueuedUpdate> _updates = [];
+    private readonly HashSet<long> _handedOutIds = [];
     private TaskCompletionSource _updateSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private JsonNode _commands = new JsonArray();
     private string _webhookUrl = string.Empty;
     private long _sequence;
     private long _confirmedOffset;
     private int _delivered;
+    private int _dropped;
+    private bool _pollInFlight;
 
     /// <summary>Creates a simulator.</summary>
     public BotApiSimulator(FakeBotApiOptions? options = null)
@@ -72,6 +75,12 @@ public sealed class BotApiSimulator
 
     /// <summary>Gets how many updates were handed out by <c>getUpdates</c>, counting redeliveries.</summary>
     public int DeliveredUpdates => Volatile.Read(ref _delivered);
+
+    /// <summary>
+    /// Gets how many queued updates were confirmed (by a positive <c>getUpdates</c> offset) or forgotten (by a negative
+    /// one) before any <c>getUpdates</c> handed them out, and whose id the bot never received.
+    /// </summary>
+    public int DroppedUpdates => Volatile.Read(ref _dropped);
 
     /// <summary>Overrides the response of a method. The function receives arguments and returns the <c>result</c> value.</summary>
     public void SetHandler(string method, Func<JsonObject, JsonNode> handler)
@@ -129,7 +138,7 @@ public sealed class BotApiSimulator
         TaskCompletionSource signal;
         lock (_gate)
         {
-            _updates.Add((JsonObject)update.DeepClone());
+            _updates.Add(new QueuedUpdate(UpdateId(update) ?? long.MaxValue, (JsonObject)update.DeepClone()));
             signal = _updateSignal;
             _updateSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -143,8 +152,29 @@ public sealed class BotApiSimulator
         ArgumentNullException.ThrowIfNull(method);
         if (string.Equals(method, "getUpdates", StringComparison.OrdinalIgnoreCase))
         {
-            var result = await GetUpdatesAsync(args, cancellationToken).ConfigureAwait(false);
-            return (200, Ok(result));
+            // Telegram allows one getUpdates at a time per bot token; an overlapping poll is refused, not queued.
+            lock (_gate)
+            {
+                if (_pollInFlight)
+                {
+                    return Error(409, "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running");
+                }
+
+                _pollInFlight = true;
+            }
+
+            try
+            {
+                var result = await GetUpdatesAsync(args, cancellationToken).ConfigureAwait(false);
+                return (200, Ok(result));
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _pollInFlight = false;
+                }
+            }
         }
 
         var call = Handle(method, args);
@@ -227,25 +257,10 @@ public sealed class BotApiSimulator
             Task signal;
             lock (_gate)
             {
-                if (offset > 0)
-                {
-                    _updates.RemoveAll(u => (UpdateId(u) ?? long.MaxValue) < offset);
-                    if (offset > _confirmedOffset)
-                    {
-                        _confirmedOffset = offset;
-                    }
-                }
-
+                Confirm(offset);
                 if (_updates.Count > 0)
                 {
-                    var batch = new JsonArray();
-                    foreach (var update in _updates.Take(limit))
-                    {
-                        batch.Add(update.DeepClone());
-                    }
-
-                    _delivered += batch.Count;
-                    return batch;
+                    return Hand(limit);
                 }
 
                 signal = _updateSignal.Task;
@@ -266,6 +281,70 @@ public sealed class BotApiSimulator
                 return [];
             }
         }
+    }
+
+    // Caller holds _gate. Applies the offset the bot sent with its getUpdates call.
+    private void Confirm(long offset)
+    {
+        if (offset < 0)
+        {
+            // Telegram: a negative offset returns the last -offset updates and forgets everything before them.
+            var keep = offset < -_updates.Count ? _updates.Count : (int)-offset;
+            for (var i = 0; i < _updates.Count - keep; i++)
+            {
+                if (!_updates[i].Handed && !_handedOutIds.Contains(_updates[i].Id))
+                {
+                    _dropped++;
+                }
+            }
+
+            _updates.RemoveRange(0, _updates.Count - keep);
+            return;
+        }
+
+        if (offset <= _confirmedOffset)
+        {
+            return;
+        }
+
+        _confirmedOffset = offset;
+        for (var i = _updates.Count - 1; i >= 0; i--)
+        {
+            var update = _updates[i];
+            if (update.Id >= offset || (!update.Handed && _handedOutIds.Contains(update.Id)))
+            {
+                // Still ahead of the bot, or a duplicate of an id the bot already received: keep it so it is delivered once.
+                continue;
+            }
+
+            if (!update.Handed)
+            {
+                _dropped++;
+            }
+
+            _updates.RemoveAt(i);
+        }
+    }
+
+    // Caller holds _gate. Hands out up to limit queued updates; updates the bot's offset already passed are removed after this.
+    private JsonArray Hand(int limit)
+    {
+        var batch = new JsonArray();
+        var taken = _updates.Take(limit).ToList();
+        foreach (var update in taken)
+        {
+            batch.Add(update.Body.DeepClone());
+            update.Handed = true;
+            _handedOutIds.Add(update.Id);
+        }
+
+        _delivered += batch.Count;
+        foreach (var update in taken.Where(u => u.Id < _confirmedOffset))
+        {
+            _updates.Remove(update);
+        }
+
+        return batch;
     }
 
     private (int, JsonNode) Dispatch(string method, JsonObject args, DateTimeOffset now)
@@ -654,6 +733,15 @@ public sealed class BotApiSimulator
             : null;
 
     private static long? UpdateId(JsonObject update) => ReadLong(update, "update_id");
+
+    private sealed class QueuedUpdate(long id, JsonObject body)
+    {
+        public long Id { get; } = id;
+
+        public JsonObject Body { get; } = body;
+
+        public bool Handed { get; set; }
+    }
 
     private static JsonObject Ok(JsonNode? result) => new() { ["ok"] = true, ["result"] = result };
 

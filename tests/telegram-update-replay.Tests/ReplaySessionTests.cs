@@ -200,6 +200,59 @@ public class ReplaySessionTests
         Assert.Contains(result.Calls, c => c.RateLimited);
     }
 
+    [Fact]
+    public async Task LongPoll_DuplicateAfterConfirmation_IsDeliveredAndReplayDrains()
+    {
+        var replay = new ReplayOptions { Mode = DeliveryMode.LongPoll, SettleTime = TimeSpan.Zero, DrainTimeout = TimeSpan.FromSeconds(10) };
+        replay.Chaos.DuplicateRate = 1;
+        await using var api = await FakeBotApi.StartAsync();
+        using var cts = new CancellationTokenSource();
+        var loop = RunPollingBotAsync(api, cts.Token);
+
+        var result = await new ReplaySession(api.Simulator, replay).RunAsync([TestData.Update(1, "a"), TestData.Update(2, "b")]);
+        await cts.CancelAsync();
+        await loop;
+
+        Assert.True(result.Drained);
+        Assert.Equal(0, result.DroppedUpdates);
+        var sent = result.Calls.Select(c => c.Body["text"]!.GetValue<string>()).Order().ToList();
+        Assert.Equal(["echo: a", "echo: a", "echo: b", "echo: b"], sent);
+    }
+
+    [Fact]
+    public async Task LongPoll_ReorderedPair_BothReachBot()
+    {
+        var replay = new ReplayOptions { Mode = DeliveryMode.LongPoll, SettleTime = TimeSpan.Zero, DrainTimeout = TimeSpan.FromSeconds(10) };
+        replay.Chaos.ReorderRate = 1;
+        await using var api = await FakeBotApi.StartAsync();
+        using var cts = new CancellationTokenSource();
+        var loop = RunPollingBotAsync(api, cts.Token);
+
+        var result = await new ReplaySession(api.Simulator, replay).RunAsync([TestData.Update(1, "a"), TestData.Update(2, "b")]);
+        await cts.CancelAsync();
+        await loop;
+
+        Assert.True(result.Drained);
+        Assert.Equal(0, result.DroppedUpdates);
+        Assert.Equal(["echo: b", "echo: a"], result.Calls.Select(c => c.Body["text"]!.GetValue<string>()));
+    }
+
+    [Fact]
+    public async Task LongPoll_UpdateConfirmedUnseen_IsReportedAsDropped_AndNotDrained()
+    {
+        // The delay hook runs before the second delivery; the "bot" confirms offset 2 there, so update 1 is
+        // removed before anyone received it.
+        var sim = new BotApiSimulator();
+        var replay = new ReplayOptions { Mode = DeliveryMode.LongPoll, Speed = 1, SettleTime = TimeSpan.Zero, DrainTimeout = TimeSpan.FromMilliseconds(100) };
+        Func<TimeSpan, CancellationToken, Task> confirmUnseen = async (_, cancellationToken) =>
+            await sim.HandleAsync("getUpdates", new JsonObject { ["offset"] = 2 }, cancellationToken);
+
+        var result = await new ReplaySession(sim, replay, null, confirmUnseen).RunAsync([TestData.Update(1, "a", 0), TestData.Update(2, "b", 3)]);
+
+        Assert.Equal(1, result.DroppedUpdates);
+        Assert.False(result.Drained);
+    }
+
     private static async Task RunPollingBotAsync(FakeBotApi api, CancellationToken cancellationToken)
     {
         using var client = new HttpClient();
@@ -211,7 +264,8 @@ public class ReplaySessionTests
                 var response = await client.GetStringAsync(new Uri(api.MethodUri("getUpdates") + $"?timeout=1&offset={offset}"), cancellationToken);
                 foreach (var update in JsonNode.Parse(response)!["result"]!.AsArray())
                 {
-                    offset = update!["update_id"]!.GetValue<long>() + 1;
+                    // Telegram's rule: confirm the highest id seen, not the last one, since batches can be out of order.
+                    offset = Math.Max(offset, update!["update_id"]!.GetValue<long>() + 1);
                     var body = new JsonObject { ["chat_id"] = 42, ["text"] = "echo: " + update["message"]!["text"] };
                     while (true)
                     {

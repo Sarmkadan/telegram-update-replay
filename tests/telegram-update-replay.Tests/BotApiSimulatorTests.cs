@@ -287,4 +287,93 @@ public class BotApiSimulatorTests
 
         Assert.Equal(9, Assert.Single(response["result"]!.AsArray())!["update_id"]!.GetValue<long>());
     }
+
+    [Fact]
+    public async Task GetUpdates_DuplicateEnqueuedAfterItsIdWasConfirmed_IsDeliveredOnce()
+    {
+        var sim = new BotApiSimulator();
+        sim.EnqueueUpdate(TestData.TextUpdate(1, 42, "a"));
+        await sim.HandleAsync("getUpdates", []);
+        await sim.HandleAsync("getUpdates", Args("""{"offset":2}"""));
+
+        sim.EnqueueUpdate(TestData.TextUpdate(1, 42, "a"));
+        var (_, redelivered) = await sim.HandleAsync("getUpdates", Args("""{"offset":2}"""));
+        var (_, after) = await sim.HandleAsync("getUpdates", Args("""{"offset":2}"""));
+
+        Assert.Equal(1, Assert.Single(redelivered["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+        Assert.Empty(after["result"]!.AsArray());
+        Assert.Equal(0, sim.DroppedUpdates);
+        Assert.Equal(0, sim.PendingUpdates);
+    }
+
+    [Fact]
+    public async Task GetUpdates_ReorderedPair_HigherIdConfirmedFirst_LowerIdIsStillDelivered()
+    {
+        var sim = new BotApiSimulator();
+        sim.EnqueueUpdate(TestData.TextUpdate(2, 42, "b"));
+        var (_, first) = await sim.HandleAsync("getUpdates", []);
+        await sim.HandleAsync("getUpdates", Args("""{"offset":3}"""));
+
+        sim.EnqueueUpdate(TestData.TextUpdate(1, 42, "a"));
+        var (_, second) = await sim.HandleAsync("getUpdates", Args("""{"offset":3}"""));
+
+        Assert.Equal(2, Assert.Single(first["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+        Assert.Equal(1, Assert.Single(second["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+        Assert.Equal(0, sim.DroppedUpdates);
+    }
+
+    [Fact]
+    public async Task GetUpdates_LimitSmallerThanQueue_ReturnsOnlyLimit_AndKeepsTheRest()
+    {
+        var sim = new BotApiSimulator();
+        for (var id = 1; id <= 5; id++)
+        {
+            sim.EnqueueUpdate(TestData.TextUpdate(id, 42, "m" + id));
+        }
+
+        var (_, page) = await sim.HandleAsync("getUpdates", Args("""{"limit":2}"""));
+        var (_, next) = await sim.HandleAsync("getUpdates", Args("""{"offset":3,"limit":2}"""));
+
+        Assert.Equal([1L, 2L], page["result"]!.AsArray().Select(u => u!["update_id"]!.GetValue<long>()));
+        Assert.Equal([3L, 4L], next["result"]!.AsArray().Select(u => u!["update_id"]!.GetValue<long>()));
+        Assert.Equal(3, sim.PendingUpdates);
+    }
+
+    [Fact]
+    public async Task GetUpdates_NegativeOffset_ReturnsLastN_AndForgetsEarlierUpdates()
+    {
+        var sim = new BotApiSimulator();
+        for (var id = 1; id <= 5; id++)
+        {
+            sim.EnqueueUpdate(TestData.TextUpdate(id, 42, "m" + id));
+        }
+
+        var (_, response) = await sim.HandleAsync("getUpdates", Args("""{"offset":-2}"""));
+
+        Assert.Equal([4L, 5L], response["result"]!.AsArray().Select(u => u!["update_id"]!.GetValue<long>()));
+        Assert.Equal(3, sim.DroppedUpdates);
+        Assert.Equal(2, sim.PendingUpdates);
+        Assert.Equal(0, sim.ConfirmedOffset);
+    }
+
+    [Fact]
+    public async Task GetUpdates_OverlappingLongPoll_IsRejectedWith409()
+    {
+        var sim = new BotApiSimulator();
+        using var cts = new CancellationTokenSource();
+        var first = sim.HandleAsync("getUpdates", Args("""{"timeout":30}"""), cts.Token);
+
+        var (status, body) = await sim.HandleAsync("getUpdates", Args("""{"timeout":30}"""));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+
+        Assert.Equal(409, status);
+        Assert.False(body["ok"]!.GetValue<bool>());
+        Assert.Contains("terminated by other getUpdates request", body["description"]!.GetValue<string>(), StringComparison.Ordinal);
+
+        sim.EnqueueUpdate(TestData.TextUpdate(7, 42, "x"));
+        var (afterStatus, afterBody) = await sim.HandleAsync("getUpdates", []);
+        Assert.Equal(200, afterStatus);
+        Assert.Equal(7, Assert.Single(afterBody["result"]!.AsArray())!["update_id"]!.GetValue<long>());
+    }
 }

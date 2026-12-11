@@ -172,6 +172,11 @@ internal static class Commands
         }
 
         var exitCode = result.FailedDeliveries > 0 || !result.Drained ? 1 : 0;
+        if (result.DroppedUpdates > 0)
+        {
+            await output.WriteLineAsync($"Bot confirmed {result.DroppedUpdates} update(s) it never received.").ConfigureAwait(false);
+        }
+
         if (!result.Drained)
         {
             await output.WriteLineAsync("Bot did not consume all updates before the drain timeout.").ConfigureAwait(false);

@@ -55,8 +55,9 @@ public sealed record DeliveryResult(PlannedDelivery Delivery, int StatusCode, st
 /// <summary>Outcome of a replay.</summary>
 /// <param name="Deliveries">Per-delivery outcomes in send order.</param>
 /// <param name="Calls">Calls the bot made, including inline webhook replies.</param>
-/// <param name="Drained">False when long-poll mode timed out before the bot confirmed all updates.</param>
-public sealed record ReplayResult(IReadOnlyList<DeliveryResult> Deliveries, IReadOnlyList<RecordedCall> Calls, bool Drained)
+/// <param name="Drained">False when long-poll mode timed out before the bot confirmed all updates, or when any update was dropped.</param>
+/// <param name="DroppedUpdates">Updates the bot confirmed without ever receiving during this replay (see <see cref="BotApiSimulator.DroppedUpdates"/>).</param>
+public sealed record ReplayResult(IReadOnlyList<DeliveryResult> Deliveries, IReadOnlyList<RecordedCall> Calls, bool Drained, int DroppedUpdates = 0)
 {
     /// <summary>Gets the number of webhook deliveries that did not return 2xx.</summary>
     public int FailedDeliveries => Deliveries.Count(d => d.StatusCode is < 200 or > 299);
@@ -127,6 +128,7 @@ public sealed class ReplaySession
         var updates = DeliveryPlanner.AssignUpdateIds(corpus.Where(e => e.Kind == EntryKind.Update));
         var plan = DeliveryPlanner.Plan(updates, _options.Speed, _options.MaxGap, _options.Chaos);
         var startSequence = _simulator.Calls.Count;
+        var startDropped = _simulator.DroppedUpdates;
         var results = new List<DeliveryResult>(plan.Count);
         var drained = true;
 
@@ -171,8 +173,14 @@ public sealed class ReplaySession
             await _delay(_options.SettleTime, cancellationToken).ConfigureAwait(false);
         }
 
+        var dropped = _simulator.DroppedUpdates - startDropped;
+        if (dropped > 0)
+        {
+            drained = false;
+        }
+
         var calls = _simulator.Calls.Skip(startSequence).ToArray();
-        return new ReplayResult(results, calls, drained);
+        return new ReplayResult(results, calls, drained, dropped);
     }
 
     private async Task<DeliveryResult> PostAsync(HttpClient client, PlannedDelivery delivery, CancellationToken cancellationToken)
