@@ -97,6 +97,52 @@ public class UpdateRecorderTests
     }
 
     [Fact]
+    public async Task SetWebhook_SecretsAreRedactedInCorpus_ButForwardedIntact()
+    {
+        const string body = """{"url":"https://ex.org/hook/123456:AAHk3jf8sdfJKHsdf87sdfhjk234sdfsdf9","secret_token":"s3cr3t"}""";
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":true}""", Encoding.UTF8, "application/json"),
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/") };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var context = Context("POST", "/bot111:SECRET/setWebhook", body);
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal(body, Assert.Single(upstream.Requests).Body);
+        Assert.DoesNotContain("s3cr3t", sink.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("AAHk3jf8", sink.ToString(), StringComparison.Ordinal);
+        var call = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal("https://ex.org/hook/<redacted-token>", call.Body["url"]!.GetValue<string>());
+        Assert.Equal("<redacted>", call.Body["secret_token"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task RedactSecretsFalse_RecordsVerbatim()
+    {
+        const string body = """{"url":"https://ex.org/hook/123456:AAHk3jf8sdfJKHsdf87sdfhjk234sdfsdf9","secret_token":"s3cr3t"}""";
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":true}""", Encoding.UTF8, "application/json"),
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/"), RedactSecrets = false };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var context = Context("POST", "/bot111:SECRET/setWebhook", body);
+
+        await recorder.HandleAsync(context);
+
+        Assert.Contains("s3cr3t", sink.ToString(), StringComparison.Ordinal);
+        Assert.Contains("AAHk3jf8", sink.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task InvalidUpdateBody_Returns400_AndRecordsNothing()
     {
         using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK));

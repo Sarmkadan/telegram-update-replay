@@ -272,9 +272,20 @@ public sealed class CorpusWriter : IDisposable
     /// <summary>Gets the number of entries written so far.</summary>
     public int Count => Volatile.Read(ref _count);
 
+    /// <summary>
+    /// Gets or sets a function applied to each entry in <see cref="Append"/> before it is serialised; its result is
+    /// what gets written. Null writes entries unchanged. Set it before recording starts.
+    /// </summary>
+    public Func<CorpusEntry, CorpusEntry>? Transform { get; set; }
+
     /// <summary>Appends an entry and flushes.</summary>
     public void Append(CorpusEntry entry)
     {
+        if (Transform is { } transform)
+        {
+            entry = transform(entry);
+        }
+
         var line = CorpusFile.ToJsonLine(entry);
         lock (_gate)
         {

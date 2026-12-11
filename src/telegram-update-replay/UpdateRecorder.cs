@@ -26,6 +26,13 @@ public sealed class UpdateRecorderOptions
     /// sizes are recorded. Zero streams every non-empty body. Default is 1 MiB.
     /// </summary>
     public int MaxRecordedBodyBytes { get; set; } = 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets whether bot tokens and <c>secret_token</c> values are replaced by <see cref="SecretRedactor"/>
+    /// in the corpus. Applied only when the writer has no <see cref="CorpusWriter.Transform"/> of its own. Forwarded
+    /// requests and responses are never changed.
+    /// </summary>
+    public bool RedactSecrets { get; set; } = true;
 }
 
 /// <summary>
@@ -51,6 +58,10 @@ public sealed partial class UpdateRecorder
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _writer = writer ?? throw new ArgumentNullException(nameof(writer));
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        if (options.RedactSecrets)
+        {
+            writer.Transform ??= SecretRedactor.Redact;
+        }
     }
 
     /// <summary>Handles one proxied request.</summary>
