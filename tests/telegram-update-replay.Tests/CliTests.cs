@@ -84,4 +84,130 @@ public sealed class CliTests : IDisposable
         Assert.Equal(2, code);
         Assert.StartsWith("error:", err.ToString(), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Sanitize_WithoutAnySalt_ReturnsUsageError()
+    {
+        var input = WriteCallCorpus("in.jsonl");
+        var output = Path.Combine(_dir, "out.jsonl");
+        var err = new StringWriter();
+        var saved = ClearSaltEnvironment();
+        try
+        {
+            var code = await Cli.RunAsync(["sanitize", input, output], TextWriter.Null, err, CancellationToken.None);
+
+            Assert.Equal(2, code);
+            Assert.Contains("needs a secret salt", err.ToString(), StringComparison.Ordinal);
+            Assert.False(File.Exists(output));
+        }
+        finally
+        {
+            RestoreSaltEnvironment(saved);
+        }
+    }
+
+    [Fact]
+    public async Task Sanitize_SaltFile_IsUsed()
+    {
+        var input = WriteCallCorpus("in.jsonl");
+        var output = Path.Combine(_dir, "out.jsonl");
+        var saltFile = Path.Combine(_dir, "salt.txt");
+        await File.WriteAllTextAsync(saltFile, "my-very-long-secret-salt\n");
+        var saved = ClearSaltEnvironment();
+        try
+        {
+            var code = await Cli.RunAsync(["sanitize", input, output, "--salt-file", saltFile], TextWriter.Null, TextWriter.Null, CancellationToken.None);
+
+            Assert.Equal(0, code);
+            var entries = CorpusFile.ReadFile(output);
+            var expected = new Sanitizer(new SanitizerOptions { Salt = "my-very-long-secret-salt" }).MapId(777);
+            Assert.Equal(expected, entries[0].Body["chat_id"]!.GetValue<long>());
+        }
+        finally
+        {
+            RestoreSaltEnvironment(saved);
+        }
+    }
+
+    [Fact]
+    public async Task Sanitize_EnvironmentSalt_IsUsed()
+    {
+        var input = WriteCallCorpus("in.jsonl");
+        var output = Path.Combine(_dir, "out.jsonl");
+        var saved = ClearSaltEnvironment();
+        try
+        {
+            Environment.SetEnvironmentVariable("TG_REPLAY_SALT", "my-very-long-secret-salt");
+
+            var code = await Cli.RunAsync(["sanitize", input, output], TextWriter.Null, TextWriter.Null, CancellationToken.None);
+
+            Assert.Equal(0, code);
+            var entries = CorpusFile.ReadFile(output);
+            var expected = new Sanitizer(new SanitizerOptions { Salt = "my-very-long-secret-salt" }).MapId(777);
+            Assert.Equal(expected, entries[0].Body["chat_id"]!.GetValue<long>());
+        }
+        finally
+        {
+            RestoreSaltEnvironment(saved);
+        }
+    }
+
+    [Fact]
+    public async Task Sanitize_ShortSalt_PrintsWarningButSucceeds()
+    {
+        var input = WriteCallCorpus("in.jsonl");
+        var output = Path.Combine(_dir, "out.jsonl");
+        var stdout = new StringWriter();
+
+        var code = await Cli.RunAsync(["sanitize", input, output, "--salt", "s"], stdout, TextWriter.Null, CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.Contains("warning: salt is shorter", stdout.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sanitize_MalformedInput_KeepsExistingOutput()
+    {
+        var input = Path.Combine(_dir, "in.jsonl");
+        var output = Path.Combine(_dir, "out.jsonl");
+        await File.WriteAllTextAsync(input, "{not json\n");
+        await File.WriteAllTextAsync(output, "KEEP");
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["sanitize", input, output, "--salt", "my-very-long-secret-salt"], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.Equal("KEEP", await File.ReadAllTextAsync(output));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp-*"));
+    }
+
+    [Fact]
+    public async Task Sanitize_SameInputAndOutput_ReturnsUsageError()
+    {
+        var input = WriteCallCorpus("in.jsonl");
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["sanitize", input, input, "--salt", "my-very-long-secret-salt"], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.StartsWith("error:", err.ToString(), StringComparison.Ordinal);
+        Assert.Contains("must be different", err.ToString(), StringComparison.Ordinal);
+    }
+
+    private string WriteCallCorpus(string name)
+    {
+        var path = Path.Combine(_dir, name);
+        CorpusFile.WriteFile(path, [TestData.Call("sendMessage", new JsonObject { ["chat_id"] = 777, ["text"] = "ok" })]);
+        return path;
+    }
+
+    private static string? ClearSaltEnvironment()
+    {
+        var saved = Environment.GetEnvironmentVariable("TG_REPLAY_SALT");
+        Environment.SetEnvironmentVariable("TG_REPLAY_SALT", null);
+        return saved;
+    }
+
+    private static void RestoreSaltEnvironment(string? saved) =>
+        Environment.SetEnvironmentVariable("TG_REPLAY_SALT", saved);
 }

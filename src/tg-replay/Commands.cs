@@ -13,7 +13,7 @@ internal static class Commands
 
         Usage:
           tg-replay record --listen :8443 --forward http://localhost:5000/bot [--out corpus.jsonl] [--api-upstream https://api.telegram.org]
-          tg-replay sanitize in.jsonl out.jsonl [--salt SECRET] [--keep-id 123456] [--no-text-scrub]
+          tg-replay sanitize in.jsonl out.jsonl [--salt-file PATH | --salt SECRET] [--keep-id 123456] [--no-text-scrub]
           tg-replay run corpus.jsonl [--webhook URL | (long-poll by default)] [--expect expected.jsonl] [--save actual.jsonl]
                         [--api-port 8081] [--token 123456:TEST-TOKEN] [--speed 0] [--max-gap 5] [--settle 0.5]
                         [--secret-token VALUE] [--ignore field]... [--unordered]
@@ -61,9 +61,22 @@ internal static class Commands
             throw new UsageException("sanitize needs <in.jsonl> <out.jsonl>.");
         }
 
+        var inPath = Path.GetFullPath(args.Positionals[0]);
+        var outPath = Path.GetFullPath(args.Positionals[1]);
+        if (string.Equals(inPath, outPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new UsageException("sanitize input and output must be different files.");
+        }
+
+        var salt = ResolveSalt(args);
+        if (salt.Length < 16)
+        {
+            output.WriteLine("warning: salt is shorter than 16 characters; pseudonymised ids can be brute-forced.");
+        }
+
         var options = new SanitizerOptions
         {
-            Salt = args.Get("salt") ?? Environment.GetEnvironmentVariable("TG_REPLAY_SALT") ?? "tg-replay",
+            Salt = salt,
             ScrubText = !args.GetSwitch("no-text-scrub"),
         };
         foreach (var keep in args.GetAll("keep-id"))
@@ -75,9 +88,46 @@ internal static class Commands
 
         var entries = CorpusFile.ReadFile(args.Positionals[0]);
         var sanitizer = new Sanitizer(options);
-        CorpusFile.WriteFile(args.Positionals[1], sanitizer.SanitizeAll(entries));
+        WriteAtomically(outPath, sanitizer.SanitizeAll(entries));
         output.WriteLine($"Sanitised {entries.Count} entries -> {args.Positionals[1]}");
         return 0;
+    }
+
+    private static string ResolveSalt(CliArguments args)
+    {
+        var salt = args.Get("salt");
+        if (salt is null && args.Get("salt-file") is { } saltFile)
+        {
+            using var reader = new StreamReader(saltFile);
+            salt = reader.ReadLine()?.Trim() ?? string.Empty;
+        }
+
+        salt ??= Environment.GetEnvironmentVariable("TG_REPLAY_SALT");
+        return string.IsNullOrEmpty(salt)
+            ? throw new UsageException("sanitize needs a secret salt: pass --salt-file, --salt or set TG_REPLAY_SALT. A public or default salt makes pseudonyms reversible.")
+            : salt;
+    }
+
+    /// <summary>Writes to a temp file next to <paramref name="outPath"/> and moves it into place, so a failure leaves any previous output intact.</summary>
+    private static void WriteAtomically(string outPath, IEnumerable<CorpusEntry> entries)
+    {
+        var tempPath = $"{outPath}.tmp-{Guid.NewGuid():N}";
+        try
+        {
+            using (var writer = new StreamWriter(tempPath, append: false))
+            {
+                CorpusFile.Write(writer, entries);
+            }
+
+            File.Move(tempPath, outPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
     }
 
     public static async Task<int> RunAsync(CliArguments args, TextWriter output, CancellationToken cancellationToken)

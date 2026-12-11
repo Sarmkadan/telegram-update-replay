@@ -36,10 +36,10 @@ Requires .NET 10.
    tg-replay record --listen :8443 --forward http://localhost:5000/bot --out corpus.jsonl
    ```
 
-2. Sanitise before sharing or committing (keep your bot's own id readable):
+2. Sanitise before sharing or committing (keep your bot's own id readable). The salt is required; keep it in a file outside the repository (first line is used, at least 16 characters), e.g. `openssl rand -hex 32 > ~/.config/tg-replay/salt`:
 
    ```bash
-   tg-replay sanitize corpus.jsonl corpus.safe.jsonl --salt "$TG_REPLAY_SALT" --keep-id 123456
+   tg-replay sanitize corpus.jsonl corpus.safe.jsonl --salt-file ~/.config/tg-replay/salt --keep-id 123456
    ```
 
 3. Replay. Start the bot with API base URL `http://127.0.0.1:8081/` and token `123456:TEST-TOKEN`, then:
