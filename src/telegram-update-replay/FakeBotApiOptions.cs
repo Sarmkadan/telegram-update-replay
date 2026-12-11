@@ -29,6 +29,9 @@ public sealed class FakeBotApiOptions
     /// <summary>Gets or sets the upper bound for <c>getUpdates</c> long-poll waits, whatever the client asks.</summary>
     public TimeSpan MaxLongPollWait { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>Gets or sets the largest upload in bytes; bigger requests get 413. The server reads 1 MiB more to allow for multipart framing. Defaults to 50 MiB, the Bot API upload limit.</summary>
+    public long MaxUploadBytes { get; set; } = 50L * 1024 * 1024;
+
     /// <summary>Gets or sets the clock used for message dates and call timestamps.</summary>
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 }

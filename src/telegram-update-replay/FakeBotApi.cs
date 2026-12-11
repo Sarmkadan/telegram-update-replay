@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -49,7 +50,13 @@ public sealed class FakeBotApi : IAsyncDisposable
         var simulator = new BotApiSimulator(options);
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, options.Port));
+        var maxRequestBytes = options.MaxUploadBytes + 1024 * 1024;
+        builder.Services.Configure<FormOptions>(form => form.MultipartBodyLengthLimit = maxRequestBytes);
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            k.Listen(IPAddress.Loopback, options.Port);
+            k.Limits.MaxRequestBodySize = maxRequestBytes;
+        });
         var app = builder.Build();
         app.Map("/bot{token}/{method}", ctx => HandleAsync(ctx, simulator, options));
         await app.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -68,19 +75,49 @@ public sealed class FakeBotApi : IAsyncDisposable
             return;
         }
 
-        JsonObject args;
         try
         {
-            args = await BotRequestParser.ParseAsync(context.Request, context.RequestAborted).ConfigureAwait(false);
+            JsonObject args;
+            try
+            {
+                args = await BotRequestParser.ParseAsync(context.Request, context.RequestAborted).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                await WriteAsync(context, 400, new JsonObject { ["ok"] = false, ["error_code"] = 400, ["description"] = "Bad Request: can't parse JSON" }).ConfigureAwait(false);
+                return;
+            }
+
+            var (status, response) = await simulator.HandleAsync(method, args, context.RequestAborted).ConfigureAwait(false);
+            await WriteAsync(context, status, response).ConfigureAwait(false);
         }
-        catch (JsonException)
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
-            await WriteAsync(context, 400, new JsonObject { ["ok"] = false, ["error_code"] = 400, ["description"] = "Bad Request: can't parse JSON" }).ConfigureAwait(false);
-            return;
+            // The bot stopped waiting (for example a long-poll during shutdown); there is nobody left to answer.
+        }
+        catch (BadHttpRequestException ex)
+        {
+            await WriteErrorAsync(context, ex.StatusCode, ex.StatusCode == 413 ? "Request Entity Too Large" : ex.Message).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            // Multipart framing errors surface as InvalidDataException or, for truncated bodies, IOException.
+            await WriteErrorAsync(context, 400, "Bad Request: can't parse request body").ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await WriteErrorAsync(context, 500, "Internal Server Error: " + ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    private static Task WriteErrorAsync(HttpContext context, int status, string description)
+    {
+        if (context.Response.HasStarted)
+        {
+            return Task.CompletedTask;
         }
 
-        var (status, response) = await simulator.HandleAsync(method, args, context.RequestAborted).ConfigureAwait(false);
-        await WriteAsync(context, status, response).ConfigureAwait(false);
+        return WriteAsync(context, status, new JsonObject { ["ok"] = false, ["error_code"] = status, ["description"] = description });
     }
 
     private static Task WriteAsync(HttpContext context, int status, JsonNode body)
