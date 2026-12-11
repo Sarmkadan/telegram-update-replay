@@ -25,6 +25,27 @@ public class UpdateRecorderTests
         }
     }
 
+    private sealed class HangingUpstream : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    private sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan by) => _now += by;
+    }
+
     private static DefaultHttpContext Context(string method, string path, string body, string contentType = "application/json")
     {
         var context = new DefaultHttpContext();
@@ -173,6 +194,75 @@ public class UpdateRecorderTests
 
         Assert.Equal(502, context.Response.StatusCode);
         Assert.Equal(1, writer.Count);
+    }
+
+    [Fact]
+    public async Task ForwardTimeout_Returns504_AndRecordsUpdateOnce()
+    {
+        var upstream = new HangingUpstream();
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ForwardTimeout = TimeSpan.FromMilliseconds(100) };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var update = TestData.TextUpdate(1, 42, "hello").ToJsonString();
+
+        var first = Context("POST", "/", update);
+        await recorder.HandleAsync(first);
+        var retry = Context("POST", "/", update);
+        await recorder.HandleAsync(retry);
+
+        Assert.Equal(504, first.Response.StatusCode);
+        Assert.Equal(504, retry.Response.StatusCode);
+        Assert.Equal(2, upstream.Requests);
+        var entry = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal(EntryKind.Update, entry.Kind);
+    }
+
+    [Fact]
+    public async Task AbortedRequest_DoesNotThrow()
+    {
+        var upstream = new HangingUpstream();
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var recorder = new UpdateRecorder(new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/") }, writer, client);
+        var context = Context("POST", "/", TestData.TextUpdate(1, 42, "hello").ToJsonString());
+        using var aborted = new CancellationTokenSource();
+        context.RequestAborted = aborted.Token;
+        aborted.CancelAfter(TimeSpan.FromMilliseconds(50));
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal(1, upstream.Requests);
+        Assert.Equal(1, writer.Count);
+    }
+
+    [Fact]
+    public async Task InlineReply_UsesArrivalTimestamp()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch.AddSeconds(1_700_000_000));
+        using var upstream = new FakeUpstream(_ =>
+        {
+            time.Advance(TimeSpan.FromSeconds(5));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"method":"sendMessage","chat_id":42,"text":"hi"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var recorder = new UpdateRecorder(new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), TimeProvider = time }, writer, client);
+        var context = Context("POST", "/", TestData.TextUpdate(1, 42, "hello").ToJsonString());
+
+        await recorder.HandleAsync(context);
+
+        var entries = CorpusFile.Read(new StringReader(sink.ToString())).ToList();
+        Assert.Equal(2, entries.Count);
+        Assert.Equal(DateTimeOffset.UnixEpoch.AddSeconds(1_700_000_000), entries[0].Timestamp);
+        Assert.Equal(entries[0].Timestamp, entries[1].Timestamp);
     }
 
     [Fact]

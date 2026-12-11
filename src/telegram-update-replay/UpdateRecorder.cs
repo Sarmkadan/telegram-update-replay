@@ -21,6 +21,12 @@ public sealed class UpdateRecorderOptions
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     /// <summary>
+    /// Gets or sets how long the bot may take to accept a forwarded update and send its response. Expiry answers
+    /// Telegram with 504 Gateway Timeout. Default is 30 seconds.
+    /// </summary>
+    public TimeSpan ForwardTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// Gets or sets the largest outgoing Bot API request body, in bytes, that is buffered and parsed in full.
     /// Larger bodies are forwarded as they arrive; only query arguments, non-file form fields, and file names and
     /// sizes are recorded. Zero streams every non-empty body. Default is 1 MiB.
@@ -51,6 +57,8 @@ public sealed partial class UpdateRecorder
     private readonly UpdateRecorderOptions _options;
     private readonly CorpusWriter _writer;
     private readonly HttpClient _client;
+    private readonly object _recentUpdatesLock = new();
+    private readonly Queue<(long UpdateId, DateTimeOffset Arrived)> _recentUpdates = new();
 
     /// <summary>Creates a recorder.</summary>
     public UpdateRecorder(UpdateRecorderOptions options, CorpusWriter writer, HttpClient client)
@@ -105,32 +113,88 @@ public sealed partial class UpdateRecorder
             return;
         }
 
-        _writer.Append(CorpusEntry.ForUpdate(update, _options.TimeProvider.GetUtcNow()));
+        var arrived = _options.TimeProvider.GetUtcNow();
+        var entry = CorpusEntry.ForUpdate(update, arrived);
+        if (TryClaimUpdateId(entry.UpdateId, arrived))
+        {
+            _writer.Append(entry);
+        }
 
         using var request = new HttpRequestMessage(HttpMethod.Post, _options.ForwardTo) { Content = new ByteArrayContent(bytes) };
         request.Content.Headers.TryAddWithoutValidation("Content-Type", context.Request.ContentType ?? "application/json");
         CopyRequestHeaders(context.Request, request);
 
-        HttpResponseMessage response;
+        using var forwardCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        forwardCts.CancelAfter(_options.ForwardTimeout);
+
+        HttpResponseMessage? response = null;
+        byte[] body;
         try
         {
-            response = await _client.SendAsync(request, context.RequestAborted).ConfigureAwait(false);
+            response = await _client.SendAsync(request, forwardCts.Token).ConfigureAwait(false);
+            body = await response.Content.ReadAsByteArrayAsync(forwardCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        {
+            response?.Dispose();
+            return;
+        }
+        catch (TaskCanceledException)
+        {
+            response?.Dispose();
+            context.Response.StatusCode = StatusCodes.Status504GatewayTimeout;
+            return;
         }
         catch (HttpRequestException)
         {
+            response?.Dispose();
             context.Response.StatusCode = StatusCodes.Status502BadGateway;
             return;
         }
 
         using (response)
         {
-            var body = await response.Content.ReadAsByteArrayAsync(context.RequestAborted).ConfigureAwait(false);
             if (response.IsSuccessStatusCode && IsJsonResponse(response) && TryParseInlineCall(body) is { } inline)
             {
-                _writer.Append(CorpusEntry.ForCall(inline.Method, inline.Args, _options.TimeProvider.GetUtcNow()));
+                _writer.Append(CorpusEntry.ForCall(inline.Method, inline.Args, arrived));
             }
 
             await WriteResponseAsync(context, response, body).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Returns false when <paramref name="updateId"/> was already recorded within the last 60 seconds, which means
+    /// Telegram is retrying that update. Otherwise remembers the id as recorded at <paramref name="arrived"/> and
+    /// returns true. Keeps at most 1000 recent ids. Updates without an <c>update_id</c> are always recorded.
+    /// </summary>
+    private bool TryClaimUpdateId(long? updateId, DateTimeOffset arrived)
+    {
+        if (updateId is not { } id)
+        {
+            return true;
+        }
+
+        var window = TimeSpan.FromSeconds(60);
+        lock (_recentUpdatesLock)
+        {
+            while (_recentUpdates.Count > 0 && arrived - _recentUpdates.Peek().Arrived > window)
+            {
+                _recentUpdates.Dequeue();
+            }
+
+            if (_recentUpdates.Any(r => r.UpdateId == id && arrived - r.Arrived <= window))
+            {
+                return false;
+            }
+
+            if (_recentUpdates.Count >= 1000)
+            {
+                _recentUpdates.Dequeue();
+            }
+
+            _recentUpdates.Enqueue((id, arrived));
+            return true;
         }
     }
 
