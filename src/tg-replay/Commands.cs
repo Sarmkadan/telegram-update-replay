@@ -185,14 +185,26 @@ internal static class Commands
     internal static ReplayOptions BuildReplayOptions(CliArguments args)
     {
         var webhook = args.Get("webhook");
+        var maxGapSeconds = args.GetDouble("max-gap", 5);
+        if (maxGapSeconds is < 0 or > 86400)
+        {
+            throw new UsageException("--max-gap must be between 0 and 86400 seconds.");
+        }
+
+        var settleSeconds = args.GetDouble("settle", 0.5);
+        if (settleSeconds is < 0 or > 3600)
+        {
+            throw new UsageException("--settle must be between 0 and 3600 seconds.");
+        }
+
         var replay = new ReplayOptions
         {
             Mode = webhook is null ? DeliveryMode.LongPoll : DeliveryMode.Webhook,
             WebhookUrl = webhook is null ? null : ParseUri(webhook, "webhook"),
             SecretToken = args.Get("secret-token"),
             Speed = args.GetDouble("speed", 0),
-            MaxGap = TimeSpan.FromSeconds(args.GetDouble("max-gap", 5)),
-            SettleTime = TimeSpan.FromSeconds(args.GetDouble("settle", 0.5)),
+            MaxGap = TimeSpan.FromSeconds(maxGapSeconds),
+            SettleTime = TimeSpan.FromSeconds(settleSeconds),
         };
         replay.Chaos.DuplicateRate = args.GetDouble("chaos-duplicate", 0);
         replay.Chaos.ReorderRate = args.GetDouble("chaos-reorder", 0);

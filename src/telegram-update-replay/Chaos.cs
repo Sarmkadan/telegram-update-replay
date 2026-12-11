@@ -27,19 +27,24 @@ public sealed class ChaosOptions
     /// <summary>Throws if a rate is outside 0..1 or a count is negative.</summary>
     public void Validate()
     {
-        if (DuplicateRate is < 0 or > 1)
+        if (!(DuplicateRate >= 0 && DuplicateRate <= 1))
         {
             throw new ArgumentOutOfRangeException(nameof(DuplicateRate), DuplicateRate, "Must be between 0 and 1.");
         }
 
-        if (ReorderRate is < 0 or > 1)
+        if (!(ReorderRate >= 0 && ReorderRate <= 1))
         {
             throw new ArgumentOutOfRangeException(nameof(ReorderRate), ReorderRate, "Must be between 0 and 1.");
         }
 
-        if (RateLimitEveryN < 0 || RetryAfterSeconds < 0)
+        if (RateLimitEveryN < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(RateLimitEveryN), "Must not be negative.");
+            throw new ArgumentOutOfRangeException(nameof(RateLimitEveryN), RateLimitEveryN, "Must not be negative.");
+        }
+
+        if (RetryAfterSeconds < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(RetryAfterSeconds), RetryAfterSeconds, "Must not be negative.");
         }
     }
 }
@@ -66,7 +71,17 @@ public static class DeliveryPlanner
     public static List<PlannedDelivery> Plan(IReadOnlyList<CorpusEntry> updates, double speed, TimeSpan maxGap, ChaosOptions? chaos = null)
     {
         ArgumentNullException.ThrowIfNull(updates);
+        if (!double.IsFinite(speed))
+        {
+            throw new ArgumentOutOfRangeException(nameof(speed), speed, "Must be finite.");
+        }
+
         ArgumentOutOfRangeException.ThrowIfNegative(speed);
+        if (maxGap < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxGap), maxGap, "Must not be negative.");
+        }
+
         chaos ??= new ChaosOptions();
         chaos.Validate();
         var random = new Random(chaos.Seed);
@@ -99,8 +114,8 @@ public static class DeliveryPlanner
             var delay = TimeSpan.Zero;
             if (speed > 0 && previous is { } prev && !duplicate)
             {
-                var gap = (entry.Timestamp - prev) / speed;
-                delay = gap < TimeSpan.Zero ? TimeSpan.Zero : gap > maxGap ? maxGap : gap;
+                var seconds = Math.Clamp((entry.Timestamp - prev).TotalSeconds / speed, 0, maxGap.TotalSeconds);
+                delay = TimeSpan.FromSeconds(seconds);
             }
 
             if (!duplicate)

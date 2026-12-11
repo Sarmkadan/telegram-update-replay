@@ -150,9 +150,14 @@ internal sealed class CliArguments
             return fallback;
         }
 
-        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+        {
+            throw new UsageException($"Option --{name} expects a number, got '{text}'.");
+        }
+
+        return double.IsFinite(value)
             ? value
-            : throw new UsageException($"Option --{name} expects a number, got '{text}'.");
+            : throw new UsageException($"Option --{name} expects a finite number, got '{text}'.");
     }
 
     public int GetInt(string name, int fallback)

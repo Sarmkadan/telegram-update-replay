@@ -56,6 +56,24 @@ public sealed class CliTests : IDisposable
         Assert.Contains("Unknown command", err.ToString(), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("--speed", "NaN")]
+    [InlineData("--speed", "Infinity")]
+    [InlineData("--max-gap", "1e300")]
+    [InlineData("--max-gap", "-5")]
+    [InlineData("--settle", "-1")]
+    [InlineData("--chaos-duplicate", "NaN")]
+    [InlineData("--retry-after", "-2")]
+    public async Task Run_NonFiniteOrOutOfRangeNumbers_AreUsageErrors(string option, string value)
+    {
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["run", "x.jsonl", option, value], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.StartsWith("error:", err.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Run_MisspelledOption_IsUsageError_WithSuggestion()
     {

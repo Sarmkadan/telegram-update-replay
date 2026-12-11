@@ -77,6 +77,42 @@ public class DeliveryPlannerTests
     }
 
     [Fact]
+    public void Plan_TinySpeed_ClampsToMaxGapInsteadOfOverflowing()
+    {
+        var updates = new List<CorpusEntry> { TestData.Update(1, "a", 0), TestData.Update(2, "b", 10) };
+
+        var plan = DeliveryPlanner.Plan(updates, 1e-12, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(TimeSpan.FromSeconds(5), plan[1].Delay);
+    }
+
+    [Fact]
+    public void Plan_NaNSpeed_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => DeliveryPlanner.Plan(Corpus(0, 1), double.NaN, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void Plan_NegativeMaxGap_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => DeliveryPlanner.Plan(Corpus(0, 1), 1, TimeSpan.FromSeconds(-1)));
+    }
+
+    [Fact]
+    public void Validate_NegativeRetryAfter_NamesRetryAfterSeconds()
+    {
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => new ChaosOptions { RetryAfterSeconds = -1 }.Validate());
+
+        Assert.Equal("RetryAfterSeconds", ex.ParamName);
+    }
+
+    [Fact]
+    public void Validate_NaNRate_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ChaosOptions { DuplicateRate = double.NaN }.Validate());
+    }
+
+    [Fact]
     public void AssignUpdateIds_FillsMissingIdsAfterMaximum()
     {
         var withoutId = TestData.TextUpdate(0, 1, "x");
