@@ -237,6 +237,65 @@ public class UpdateRecorderTests
         Assert.Null(call.Response);
     }
 
+    [Theory]
+    [InlineData("/bothook/telegram")]
+    [InlineData("/bots/main")]
+    [InlineData("/botapi/update")]
+    public async Task WebhookPathStartingWithBot_IsTreatedAsUpdate(string path)
+    {
+        var forwardTo = new Uri("http://localhost:5000/bot");
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK));
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var recorder = new UpdateRecorder(new UpdateRecorderOptions { ForwardTo = forwardTo, ApiUpstream = new Uri("http://api.invalid/") }, writer, client);
+        var context = Context("POST", path, TestData.TextUpdate(1, 42, "hello").ToJsonString());
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal(forwardTo, Assert.Single(upstream.Requests).Uri);
+        var entry = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal(EntryKind.Update, entry.Kind);
+    }
+
+    [Fact]
+    public async Task ApiPathWithRealTokenShape_IsProxiedUpstream()
+    {
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"id":111}}""", Encoding.UTF8, "application/json"),
+        });
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var options = new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/") };
+        var recorder = new UpdateRecorder(options, writer, client);
+        var context = Context("POST", "/bot111:SECRET/getMe", string.Empty, "application/x-www-form-urlencoded");
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal("http://api.invalid/bot111:SECRET/getMe", Assert.Single(upstream.Requests).Uri.ToString());
+        var call = Assert.Single(CorpusFile.Read(new StringReader(sink.ToString())));
+        Assert.Equal("getMe", call.Method);
+    }
+
+    [Fact]
+    public async Task TokenWithQueryCharacters_IsNotProxiedAsApiCall()
+    {
+        using var upstream = new FakeUpstream(_ => new HttpResponseMessage(HttpStatusCode.OK));
+        using var client = new HttpClient(upstream);
+        var sink = new StringWriter();
+        using var writer = new CorpusWriter(sink);
+        var recorder = new UpdateRecorder(new UpdateRecorderOptions { ForwardTo = new Uri("http://localhost:5000/"), ApiUpstream = new Uri("http://api.invalid/") }, writer, client);
+        // The path as ASP.NET exposes it after URL-decoding "/bot1:a%3Fx=1/getMe".
+        var context = Context("GET", "/bot1:a?x=1/getMe", string.Empty);
+
+        await recorder.HandleAsync(context);
+
+        Assert.Equal(404, context.Response.StatusCode);
+        Assert.Empty(upstream.Requests);
+    }
+
     private static byte[] MultipartBody(string boundary, byte[] file)
     {
         var head = Encoding.UTF8.GetBytes(

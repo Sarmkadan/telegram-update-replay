@@ -36,7 +36,7 @@ public sealed class UpdateRecorderOptions
 }
 
 /// <summary>
-/// Recording proxy. Mount it as terminal middleware: POSTs to <c>/bot{token}/{method}</c> are the bot's
+/// Recording proxy. Mount it as terminal middleware: POSTs to <c>/bot&lt;digits&gt;:&lt;secret&gt;/&lt;method&gt;</c> are the bot's
 /// outgoing Bot API calls and are forwarded to <see cref="UpdateRecorderOptions.ApiUpstream"/>; any other POST
 /// is an incoming update from Telegram and is forwarded to <see cref="UpdateRecorderOptions.ForwardTo"/>.
 /// Both directions are appended to a <see cref="CorpusWriter"/>. Bot tokens are never written to the corpus.
@@ -419,7 +419,7 @@ public sealed partial class UpdateRecorder
         }
     }
 
-    [GeneratedRegex(@"^/bot(?<token>[^/]+)/(?<method>[A-Za-z]+)$")]
+    [GeneratedRegex(@"^/bot(?<token>\d+:[A-Za-z0-9_-]+)/(?<method>[A-Za-z]+)$")]
     private static partial Regex ApiPath();
 
     /// <summary>The first bytes of a request body; <see cref="Complete"/> means they are the whole body.</summary>
