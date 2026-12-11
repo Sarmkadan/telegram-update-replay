@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using TelegramUpdateReplay;
@@ -165,5 +168,189 @@ public class FakeBotApiTests
         var ok = await client.GetAsync(api.MethodUri("getMe"));
 
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_Twice_DoesNotThrow()
+    {
+        var api = await FakeBotApi.StartAsync();
+
+        await api.DisposeAsync();
+        var second = await Record.ExceptionAsync(() => api.DisposeAsync().AsTask());
+
+        Assert.Null(second);
+    }
+
+    [Fact]
+    public async Task Dispose_ReleasesPort()
+    {
+        var api = await FakeBotApi.StartAsync(new FakeBotApiOptions { Port = 0 });
+        var port = api.BaseAddress.Port;
+
+        await api.DisposeAsync();
+
+        Assert.True(await CanBindWithinAsync(port, TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task StartAsync_PortInUse_ThrowsIOException_WithPortInMessage()
+    {
+        using var blocker = new TcpListener(IPAddress.Loopback, 0);
+        blocker.Start();
+        var port = ((IPEndPoint)blocker.LocalEndpoint).Port;
+
+        var ex = await Assert.ThrowsAnyAsync<IOException>(() => FakeBotApi.StartAsync(new FakeBotApiOptions { Port = port }));
+
+        Assert.Contains(port.ToString(CultureInfo.InvariantCulture), ex.Message);
+    }
+
+    [Fact]
+    public async Task StartAsync_CancelledToken_Throws_AndDoesNotLeakPort()
+    {
+        var port = FreePort();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => FakeBotApi.StartAsync(new FakeBotApiOptions { Port = port }, cts.Token));
+
+        Assert.True(await CanBindWithinAsync(port, TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task TwoInstances_UseDifferentPorts_AndSeparateState()
+    {
+        await using var first = await FakeBotApi.StartAsync();
+        await using var second = await FakeBotApi.StartAsync();
+        using var client = new HttpClient();
+
+        Assert.NotEqual(first.BaseAddress.Port, second.BaseAddress.Port);
+        using var json = new StringContent("""{"chat_id":42,"text":"only first"}""", Encoding.UTF8, "application/json");
+        (await client.PostAsync(first.MethodUri("sendMessage"), json)).EnsureSuccessStatusCode();
+        (await client.GetAsync(second.MethodUri("getMe"))).EnsureSuccessStatusCode();
+
+        Assert.Equal("sendMessage", Assert.Single(first.Calls).Method);
+        Assert.Equal("getMe", Assert.Single(second.Calls).Method);
+    }
+
+    [Fact]
+    public async Task LongPoll_ClientDisconnect_ReleasesWaiter()
+    {
+        await using var api = await FakeBotApi.StartAsync();
+        using var client = new HttpClient();
+        using var cts = new CancellationTokenSource();
+        var poll = client.GetAsync(api.MethodUri("getUpdates") + "?timeout=30", cts.Token);
+        Assert.True(await WaitUntilAsync(() => api.Simulator.ActivePolls == 1, TimeSpan.FromSeconds(5)));
+
+        await Task.Delay(100);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => poll);
+        Assert.True(await WaitUntilAsync(() => api.Simulator.ActivePolls == 0, TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
+    public async Task LongPoll_TimeoutParameter_IsCappedByMaxLongPollWait()
+    {
+        await using var api = await FakeBotApi.StartAsync(new FakeBotApiOptions { MaxLongPollWait = TimeSpan.FromMilliseconds(200) });
+        using var client = new HttpClient();
+        var watch = Stopwatch.StartNew();
+
+        var response = await client.GetAsync(api.MethodUri("getUpdates") + "?timeout=30");
+
+        watch.Stop();
+        response.EnsureSuccessStatusCode();
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        Assert.Empty(body["result"]!.AsArray());
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"long poll took {watch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task DisposeDuringLongPoll_CompletesPromptly()
+    {
+        var api = await FakeBotApi.StartAsync();
+        using var client = new HttpClient();
+        _ = client.GetAsync(api.MethodUri("getUpdates") + "?timeout=30");
+        Assert.True(await WaitUntilAsync(() => api.Simulator.ActivePolls == 1, TimeSpan.FromSeconds(5)));
+        var watch = Stopwatch.StartNew();
+
+        var dispose = api.DisposeAsync().AsTask();
+        var finished = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(5)));
+
+        watch.Stop();
+        Assert.True(finished == dispose, "DisposeAsync did not finish within 5 s while a long poll was open");
+        await dispose;
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"dispose took {watch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task MethodUri_ComposesBotTokenPath()
+    {
+        await using var api = await FakeBotApi.StartAsync(new FakeBotApiOptions { Token = "999:ABC" });
+
+        Assert.Equal(api.BaseAddress.AbsoluteUri + "bot999:ABC/getMe", api.MethodUri("getMe").AbsoluteUri);
+    }
+
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(10);
+        }
+
+        return true;
+    }
+
+    private static int FreePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            return ((IPEndPoint)listener.LocalEndpoint).Port;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    private static async Task<bool> CanBindWithinAsync(int port, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!TryBind(port))
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return true;
+    }
+
+    private static bool TryBind(int port)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        try
+        {
+            listener.Start();
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+        finally
+        {
+            listener.Stop();
+        }
     }
 }

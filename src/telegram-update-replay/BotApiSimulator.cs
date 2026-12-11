@@ -36,6 +36,7 @@ public sealed class BotApiSimulator
     private int _delivered;
     private int _dropped;
     private bool _pollInFlight;
+    private int _activePolls;
 
     /// <summary>Creates a simulator.</summary>
     public BotApiSimulator(FakeBotApiOptions? options = null)
@@ -51,6 +52,18 @@ public sealed class BotApiSimulator
             lock (_gate)
             {
                 return _calls.ToArray();
+            }
+        }
+    }
+
+    /// <summary>Gets the number of <c>getUpdates</c> long polls currently waiting; 0 when none is open.</summary>
+    internal int ActivePolls
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _activePolls;
             }
         }
     }
@@ -161,6 +174,7 @@ public sealed class BotApiSimulator
                 }
 
                 _pollInFlight = true;
+                _activePolls++;
             }
 
             try
@@ -173,6 +187,7 @@ public sealed class BotApiSimulator
                 lock (_gate)
                 {
                     _pollInFlight = false;
+                    _activePolls--;
                 }
             }
         }

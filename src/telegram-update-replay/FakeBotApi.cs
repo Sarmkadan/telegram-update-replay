@@ -18,6 +18,8 @@ namespace TelegramUpdateReplay;
 /// </summary>
 public sealed class FakeBotApi : IAsyncDisposable
 {
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(2);
+
     private readonly WebApplication _app;
 
     private FakeBotApi(WebApplication app, BotApiSimulator simulator, FakeBotApiOptions options, Uri baseAddress)
@@ -59,7 +61,16 @@ public sealed class FakeBotApi : IAsyncDisposable
         });
         var app = builder.Build();
         app.Map("/bot{token}/{method}", ctx => HandleAsync(ctx, simulator, options));
-        await app.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await app.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Kestrel may already have bound the port before failing; release it so the next start can use it.
+            await app.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
         return new FakeBotApi(app, simulator, options, new Uri(address.TrimEnd('/') + "/"));
@@ -135,7 +146,19 @@ public sealed class FakeBotApi : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        await _app.StopAsync().ConfigureAwait(false);
+        // Graceful stop waits for in-flight requests, and a parked getUpdates long poll only ends at its own
+        // timeout (up to MaxLongPollWait). Bound the wait so disposal cannot hang; when the token fires Kestrel
+        // aborts the remaining connections, which releases the port.
+        using var stopCts = new CancellationTokenSource(StopTimeout);
+        try
+        {
+            await _app.StopAsync(stopCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopCts.IsCancellationRequested)
+        {
+            // Stop was forced; continue to dispose.
+        }
+
         await _app.DisposeAsync().ConfigureAwait(false);
     }
 }
