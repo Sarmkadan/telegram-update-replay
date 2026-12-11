@@ -12,6 +12,7 @@ namespace TelegramUpdateReplay;
 public sealed class BotApiSimulator
 {
     private const int MaxTextLength = 4096;
+    private const int MaxCaptionLength = 1024;
     private static readonly string[] MediaFields =
     [
         "photo", "document", "video", "audio", "voice", "animation", "sticker", "video_note",
@@ -401,6 +402,11 @@ public sealed class BotApiSimulator
             return Error(400, "Bad Request: message to edit not found");
         }
 
+        if (message["from"]?["id"]?.ToString() != _options.BotId.ToString(CultureInfo.InvariantCulture))
+        {
+            return Error(400, "Bad Request: message can't be edited");
+        }
+
         var newValue = args[field];
         if (field != "reply_markup")
         {
@@ -413,16 +419,44 @@ public sealed class BotApiSimulator
             {
                 return Error(400, "Bad Request: there is no text in the message to edit");
             }
+
+            if (field == "caption" && !MediaFields.Any(f => message.ContainsKey(f)))
+            {
+                return Error(400, "Bad Request: there is no caption in the message to edit");
+            }
+
+            if (field == "text" && newValue.ToString().Length > MaxTextLength)
+            {
+                return Error(400, "Bad Request: MESSAGE_TOO_LONG");
+            }
+
+            if (field == "caption" && newValue.ToString().Length > MaxCaptionLength)
+            {
+                return Error(400, "Bad Request: MEDIA_CAPTION_TOO_LONG");
+            }
         }
 
-        var sameValue = JsonNode.DeepEquals(message[field], newValue);
+        var sameValue = field == "reply_markup"
+            ? JsonNode.DeepEquals(message[field], newValue)
+            : string.Equals(message[field]?.ToString(), newValue?.ToString(), StringComparison.Ordinal);
         var sameMarkup = field == "reply_markup" || JsonNode.DeepEquals(message["reply_markup"], args["reply_markup"]);
         if (sameValue && sameMarkup)
         {
             return Error(400, "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message");
         }
 
-        message[field] = newValue?.DeepClone();
+        if (field == "reply_markup")
+        {
+            message[field] = newValue?.DeepClone();
+        }
+        else
+        {
+            message[field] = newValue!.ToString();
+            var entitiesField = field == "text" ? "entities" : "caption_entities";
+            message.Remove(entitiesField);
+            CopyIfPresent(args, message, entitiesField);
+        }
+
         if (field != "reply_markup")
         {
             message["reply_markup"] = args["reply_markup"]?.DeepClone();

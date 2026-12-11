@@ -152,6 +152,82 @@ public class BotApiSimulatorTests
     }
 
     [Fact]
+    public void EditMessageText_IncomingUserMessage_CannotBeEdited()
+    {
+        var sim = new BotApiSimulator();
+        sim.ObserveUpdate(TestData.TextUpdate(1, 42, "hi", messageId: 100));
+
+        var call = sim.Handle("editMessageText", Args("""{"chat_id":42,"message_id":100,"text":"x"}"""));
+
+        Assert.Equal(400, call.StatusCode);
+        Assert.Equal("Bad Request: message can't be edited", call.Response["description"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void EditMessageText_TooLong_Returns400()
+    {
+        var sim = new BotApiSimulator();
+        var id = sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"one"}""")).Response["result"]!["message_id"]!.GetValue<long>();
+
+        var tooLong = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["text"] = new string('a', 4097) });
+        var maxLength = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["text"] = new string('a', 4096) });
+
+        Assert.Equal("Bad Request: MESSAGE_TOO_LONG", tooLong.Response["description"]!.GetValue<string>());
+        Assert.True(maxLength.Succeeded);
+    }
+
+    [Fact]
+    public void EditMessageCaption_OnTextMessage_Returns400()
+    {
+        var sim = new BotApiSimulator();
+        var id = sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"one"}""")).Response["result"]!["message_id"]!.GetValue<long>();
+
+        var call = sim.Handle("editMessageCaption", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["caption"] = "x" });
+
+        Assert.Equal(400, call.StatusCode);
+        Assert.Contains("there is no caption in the message to edit", call.Response["description"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EditMessageCaption_TooLong_Returns400()
+    {
+        var sim = new BotApiSimulator();
+        var id = sim.Handle("sendPhoto", Args("""{"chat_id":42,"photo":"abc","caption":"pic"}""")).Response["result"]!["message_id"]!.GetValue<long>();
+
+        var tooLong = sim.Handle("editMessageCaption", new JsonObject { ["chat_id"] = 42, ["message_id"] = id, ["caption"] = new string('a', 1025) });
+        var maxLength = sim.Handle("editMessageCaption", new JsonObject { ["chat_id"] = 42, ["message_id"] = id, ["caption"] = new string('a', 1024) });
+
+        Assert.Equal("Bad Request: MEDIA_CAPTION_TOO_LONG", tooLong.Response["description"]!.GetValue<string>());
+        Assert.True(maxLength.Succeeded);
+    }
+
+    [Fact]
+    public void EditMessageText_DropsStaleEntities()
+    {
+        var sim = new BotApiSimulator();
+        var id = sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"bold","entities":[{"type":"bold","offset":0,"length":2}]}""")).Response["result"]!["message_id"]!.GetValue<long>();
+
+        var dropped = sim.Handle("editMessageText", new JsonObject { ["chat_id"] = 5, ["message_id"] = id, ["text"] = "plain" });
+        var withEntities = sim.Handle("editMessageText", Args($$"""{"chat_id":5,"message_id":{{id}},"text":"plain!","entities":[{"type":"italic","offset":0,"length":5}]}"""));
+
+        Assert.True(dropped.Succeeded);
+        Assert.False(dropped.Response["result"]!.AsObject().ContainsKey("entities"));
+        Assert.Equal("italic", withEntities.Response["result"]!["entities"]![0]!["type"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void EditMessageText_NumericNewValueEqualToStoredText_IsNotModified()
+    {
+        var sim = new BotApiSimulator();
+        sim.Handle("sendMessage", Args("""{"chat_id":5,"text":"123"}"""));
+
+        var call = sim.Handle("editMessageText", Args("""{"chat_id":5,"message_id":1,"text":123}"""));
+
+        Assert.Equal(400, call.StatusCode);
+        Assert.Contains("message is not modified", call.Response["description"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void UnknownMethod_Returns404()
     {
         Assert.Equal(404, new BotApiSimulator().Handle("sendTelepathy", []).StatusCode);
