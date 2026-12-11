@@ -189,6 +189,72 @@ public class CorpusFileTests
         }
     }
 
+    [Fact]
+    public void ToJsonLine_WritesNonAsciiVerbatim()
+    {
+        var line = CorpusFile.ToJsonLine(TestData.Update(1, "Привет 👋 ü"));
+
+        Assert.Contains("Привет 👋 ü", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ToJsonLine_EscapesControlAndLineSeparators()
+    {
+        const string text = "a\nb\tc\u2028d\u2029e\u0001fg";
+
+        var line = CorpusFile.ToJsonLine(TestData.Update(1, text));
+
+        Assert.DoesNotContain('\n', line);
+        Assert.DoesNotContain('\r', line);
+        Assert.DoesNotContain('\u2028', line);
+        Assert.DoesNotContain('\u2029', line);
+        var parsed = CorpusFile.FromJsonLine(line);
+        Assert.Equal(text, parsed.Body["message"]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void RoundTrip_PreservesHtmlCharacters()
+    {
+        const string text = "<b>a&b</b>'";
+
+        var line = CorpusFile.ToJsonLine(TestData.Update(1, text));
+
+        Assert.Contains(text, line, StringComparison.Ordinal);
+        var parsed = CorpusFile.FromJsonLine(line);
+        Assert.Equal(text, parsed.Body["message"]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void OldEscapedFile_StillParses()
+    {
+        const string oldLine = @"{""kind"":""update"",""ts"":""2026-12-01T10:00:00+00:00"",""body"":{""update_id"":1,""message"":{""message_id"":1,""date"":1700000000,""chat"":{""id"":1},""text"":""Привет 👋""}}}";
+
+        var entry = CorpusFile.FromJsonLine(oldLine);
+
+        Assert.Equal("Привет 👋", entry.Body["message"]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void WriteFile_ProducesUtf8WithoutBom()
+    {
+        var dir = NewTempDirectory();
+        try
+        {
+            var path = Path.Combine(dir, "corpus.jsonl");
+
+            CorpusFile.WriteFile(path, new[] { TestData.Update(1, "Привет") });
+
+            var bytes = File.ReadAllBytes(path);
+            Assert.NotEqual(new byte[] { 0xEF, 0xBB, 0xBF }, bytes.Take(3).ToArray());
+            Assert.Contains("Привет", System.Text.Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static string NewTempDirectory()
     {
         var dir = Path.Combine(Path.GetTempPath(), "corpus-tests-" + Guid.NewGuid().ToString("N"));

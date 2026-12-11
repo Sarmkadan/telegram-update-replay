@@ -80,7 +80,7 @@ One JSON object per line:
 {"kind":"call","ts":"2026-12-01T10:00:00.2+00:00","method":"sendMessage","body":{"chat_id":42,"text":"hi"},"response":{"ok":true,"result":{...}}}
 ```
 
-Bare Telegram updates (one per line) are accepted as input; blank lines and lines starting with `#` are skipped.
+Bare Telegram updates (one per line) are accepted as input; blank lines and lines starting with `#` are skipped. Lines are UTF-8 with non-ASCII text written verbatim; only JSON-required characters, control characters, U+2028/U+2029 and unpaired surrogates are escaped, so each entry stays on one line.
 
 ## Roadmap
 

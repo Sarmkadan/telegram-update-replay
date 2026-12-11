@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace TelegramUpdateReplay;
 
@@ -11,6 +12,11 @@ namespace TelegramUpdateReplay;
 /// </summary>
 public static class CorpusFile
 {
+    // Matches the escapes the default encoder writes: a surrogate pair, a single \uXXXX, or any other escape.
+    private static readonly Regex EscapeSequence = new(
+        @"\\u(?<hi>[dD][89abAB][0-9a-fA-F]{2})\\u(?<lo>[dD][c-fC-F][0-9a-fA-F]{2})|\\u(?<unit>[0-9a-fA-F]{4})|\\.",
+        RegexOptions.CultureInvariant);
+
     /// <summary>Serialises one entry to a single JSON line (no trailing newline).</summary>
     public static string ToJsonLine(CorpusEntry entry)
     {
@@ -31,7 +37,30 @@ public static class CorpusFile
             obj["response"] = entry.Response.DeepClone();
         }
 
-        return obj.ToJsonString();
+        // The default encoder escapes all non-ASCII and '<', '>', '&', '\''. Decode those back to characters because the
+        // file is never embedded in HTML. Escapes stay for control characters, U+2028/U+2029 and unpaired surrogates.
+        return EscapeSequence.Replace(obj.ToJsonString(), DecodeReadableEscape);
+    }
+
+    private static string DecodeReadableEscape(Match match)
+    {
+        if (match.Groups["hi"].Success)
+        {
+            return string.Concat(
+                (char)Convert.ToInt32(match.Groups["hi"].Value, 16),
+                (char)Convert.ToInt32(match.Groups["lo"].Value, 16));
+        }
+
+        if (match.Groups["unit"].Success)
+        {
+            var c = (char)Convert.ToInt32(match.Groups["unit"].Value, 16);
+            if (!char.IsControl(c) && !char.IsSurrogate(c) && c is not ('\u2028' or '\u2029'))
+            {
+                return c.ToString();
+            }
+        }
+
+        return match.Value;
     }
 
     /// <summary>Parses one JSON line. Throws <see cref="FormatException"/> with the line number on malformed input.</summary>
