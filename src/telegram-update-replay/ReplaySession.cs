@@ -39,7 +39,7 @@ public sealed class ReplayOptions
     /// <summary>Gets or sets how long to wait for the bot to drain the long-poll queue.</summary>
     public TimeSpan DrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Gets or sets the timeout of one webhook POST.</summary>
+    /// <summary>Gets or sets the timeout of one webhook POST. Must be greater than zero or <see cref="Timeout.InfiniteTimeSpan"/> (webhook mode).</summary>
     public TimeSpan WebhookTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Gets the chaos settings. 429 injection is applied by configuring the fake API (see <see cref="ReplaySession"/>).</summary>
@@ -79,6 +79,10 @@ public sealed class ReplaySession
     /// <param name="options">Replay options.</param>
     /// <param name="webhookHandler">Optional HTTP handler for webhook POSTs (tests can host the bot in-process).</param>
     /// <param name="delay">Optional delay function, replaceable in tests.</param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// A timing option is out of range; the exception's <c>ParamName</c> is the name of the <see cref="ReplayOptions"/> property.
+    /// </exception>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2208", Justification = "ParamName intentionally names the ReplayOptions property, not a constructor parameter.")]
     public ReplaySession(BotApiSimulator simulator, ReplayOptions options, HttpMessageHandler? webhookHandler = null, Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _simulator = simulator ?? throw new ArgumentNullException(nameof(simulator));
@@ -88,6 +92,21 @@ public sealed class ReplaySession
         if (_options.Mode == DeliveryMode.Webhook && _options.WebhookUrl is null)
         {
             throw new ArgumentException("Webhook mode requires WebhookUrl.", nameof(options));
+        }
+
+        if (_options.Mode == DeliveryMode.Webhook && _options.WebhookTimeout != Timeout.InfiniteTimeSpan && _options.WebhookTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ReplayOptions.WebhookTimeout), _options.WebhookTimeout, "WebhookTimeout must be greater than zero or Timeout.InfiniteTimeSpan.");
+        }
+
+        if (_options.DrainTimeout < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ReplayOptions.DrainTimeout), _options.DrainTimeout, "DrainTimeout must not be negative.");
+        }
+
+        if (_options.SettleTime < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ReplayOptions.SettleTime), _options.SettleTime, "SettleTime must not be negative.");
         }
     }
 
@@ -111,7 +130,10 @@ public sealed class ReplaySession
         var results = new List<DeliveryResult>(plan.Count);
         var drained = true;
 
-        using var client = _handler is null ? new HttpClient() : new HttpClient(_handler, disposeHandler: false);
+        // The default client does not follow redirects: a 301/302/303 would be re-issued as GET and could pass as 200.
+        using var client = _handler is null
+            ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(1) })
+            : new HttpClient(_handler, disposeHandler: false);
         client.Timeout = _options.WebhookTimeout;
 
         foreach (var delivery in plan)
@@ -168,12 +190,17 @@ public sealed class ReplaySession
         {
             using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var code = (int)response.StatusCode;
             if (response.IsSuccessStatusCode)
             {
                 RecordInlineReply(text);
+                return new DeliveryResult(delivery, code, null);
             }
 
-            return new DeliveryResult(delivery, (int)response.StatusCode, null);
+            var error = code is >= 300 and <= 399
+                ? $"redirect to {response.Headers.Location}; webhook URL must be the final URL"
+                : $"HTTP {code}: {SingleLine(text)}";
+            return new DeliveryResult(delivery, code, error);
         }
         catch (HttpRequestException ex)
         {
@@ -183,6 +210,12 @@ public sealed class ReplaySession
         {
             return new DeliveryResult(delivery, 0, "timeout: " + ex.Message);
         }
+    }
+
+    private static string SingleLine(string text)
+    {
+        var line = string.Join(' ', text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return line.Length <= 200 ? line : line[..200];
     }
 
     private void RecordInlineReply(string text)

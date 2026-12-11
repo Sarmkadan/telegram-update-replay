@@ -156,6 +156,10 @@ internal static class Commands
         var session = new ReplaySession(api.Simulator, replay);
         var result = await session.RunAsync(corpus, cancellationToken).ConfigureAwait(false);
         await output.WriteLineAsync($"Delivered {result.Deliveries.Count} update(s), {result.FailedDeliveries} failed; bot made {result.Calls.Count} call(s).").ConfigureAwait(false);
+        foreach (var failed in result.Deliveries.Where(d => d.StatusCode is < 200 or > 299).Take(5))
+        {
+            await output.WriteLineAsync($"  update {failed.Delivery.Entry.UpdateId}: {failed.Error}").ConfigureAwait(false);
+        }
 
         // Read the golden file before --save may overwrite it.
         IReadOnlyList<CorpusEntry> expected = args.Get("expect") is { } goldenPath ? CorpusFile.ReadFile(goldenPath) : [];

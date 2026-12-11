@@ -1,5 +1,12 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TelegramUpdateReplay;
 
 namespace TelegramUpdateReplay.Tests;
@@ -92,6 +99,88 @@ public class ReplaySessionTests
     }
 
     [Fact]
+    public void Constructor_ZeroOrNegativeWebhookTimeout_ThrowsNamedArgument()
+    {
+        foreach (var timeout in new[] { TimeSpan.Zero, TimeSpan.FromSeconds(-1) })
+        {
+            var options = WebhookOptions();
+            options.WebhookTimeout = timeout;
+
+            var ex = Assert.Throws<ArgumentOutOfRangeException>(() => new ReplaySession(new BotApiSimulator(), options, new StaticHandler(System.Net.HttpStatusCode.OK)));
+            Assert.Equal("WebhookTimeout", ex.ParamName);
+        }
+    }
+
+    [Fact]
+    public async Task InfiniteWebhookTimeout_IsAccepted()
+    {
+        using var bot = new StaticHandler(System.Net.HttpStatusCode.OK);
+        var options = WebhookOptions();
+        options.WebhookTimeout = Timeout.InfiniteTimeSpan;
+
+        var result = await new ReplaySession(new BotApiSimulator(), options, bot).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.Equal(0, result.FailedDeliveries);
+    }
+
+    [Fact]
+    public void Constructor_NegativeDrainOrSettleTime_ThrowsNamedArgument()
+    {
+        var drain = WebhookOptions();
+        drain.DrainTimeout = TimeSpan.FromSeconds(-1);
+        Assert.Equal("DrainTimeout", Assert.Throws<ArgumentOutOfRangeException>(() => new ReplaySession(new BotApiSimulator(), drain, new StaticHandler(System.Net.HttpStatusCode.OK))).ParamName);
+
+        var settle = WebhookOptions();
+        settle.SettleTime = TimeSpan.FromSeconds(-1);
+        Assert.Equal("SettleTime", Assert.Throws<ArgumentOutOfRangeException>(() => new ReplaySession(new BotApiSimulator(), settle, new StaticHandler(System.Net.HttpStatusCode.OK))).ParamName);
+    }
+
+    [Fact]
+    public async Task Redirect_IsReportedAsFailure_WithLocation()
+    {
+        // Injected handlers are used as-is; the no-redirect policy applies only to the default client (see the Kestrel test).
+        using var bot = new DelegateHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.MovedPermanently) { Headers = { Location = new Uri("https://x/bot") } });
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        var failed = Assert.Single(result.Deliveries);
+        Assert.Equal(301, failed.StatusCode);
+        Assert.Contains("redirect to https://x/bot", failed.Error);
+    }
+
+    [Fact]
+    public async Task Non2xx_ErrorContainsStatusAndBody()
+    {
+        using var bot = new DelegateHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { Content = new StringContent("Not Found\nno such route") });
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.Equal("HTTP 404: Not Found no such route", Assert.Single(result.Deliveries).Error);
+    }
+
+    [Fact]
+    public async Task DefaultClient_DoesNotFollowRedirect_ReportsFailure()
+    {
+        // A loopback app whose /hook redirects POST to /bot, which answers 200 to GET. A client that follows
+        // the 301 as GET would report success; the session must report the redirect as a failure.
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(k => k.Listen(System.Net.IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        app.MapPost("/hook", () => Results.Redirect("/bot", permanent: true));
+        app.MapGet("/bot", () => Results.Ok());
+        await app.StartAsync();
+        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        var options = new ReplayOptions { WebhookUrl = new Uri(address + "/hook"), SettleTime = TimeSpan.Zero };
+
+        var result = await new ReplaySession(new BotApiSimulator(), options).RunAsync([TestData.Update(1, "a")]);
+
+        var failed = Assert.Single(result.Deliveries);
+        Assert.Equal(301, failed.StatusCode);
+        Assert.Contains("redirect to /bot", failed.Error);
+    }
+
+    [Fact]
     public async Task LongPoll_BotLoopConsumesAllUpdates_AndRetriesAfter429()
     {
         var replay = new ReplayOptions { Mode = DeliveryMode.LongPoll, SettleTime = TimeSpan.FromMilliseconds(100), DrainTimeout = TimeSpan.FromSeconds(10) };
@@ -140,6 +229,12 @@ public class ReplaySessionTests
         {
             // Test finished.
         }
+    }
+
+    private sealed class DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request));
     }
 
     private sealed class StaticHandler(System.Net.HttpStatusCode status) : HttpMessageHandler
