@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using TelegramUpdateReplay;
 using TgReplay;
 
@@ -53,6 +54,88 @@ public sealed class CliTests : IDisposable
         Assert.Equal(2, await Cli.RunAsync(["run", "x.jsonl", "--chaos-reorder", "3"], TextWriter.Null, err, CancellationToken.None));
         Assert.Equal(2, await Cli.RunAsync(["run", "x.jsonl", "--webhook", "ftp://nope"], TextWriter.Null, err, CancellationToken.None));
         Assert.Contains("Unknown command", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Run_MisspelledOption_IsUsageError_WithSuggestion()
+    {
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["run", "c.jsonl", "--expct", "e.jsonl"], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.Contains("Unknown option --expct for 'run'", err.ToString(), StringComparison.Ordinal);
+        Assert.Contains("--expect", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Run_HelpAfterCommand_PrintsUsageAndReturns0()
+    {
+        var stdout = new StringWriter();
+
+        var code = await Cli.RunAsync(["run", "--help"], stdout, TextWriter.Null, CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.Contains("Usage:", stdout.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ShortHelp_Returns0()
+    {
+        var stdout = new StringWriter();
+
+        var code = await Cli.RunAsync(["-h"], stdout, TextWriter.Null, CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.Contains("Usage:", stdout.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sanitize_OptionValueLooksLikeOption_IsUsageError()
+    {
+        var err = new StringWriter();
+
+        var code = await Cli.RunAsync(["sanitize", "a", "b", "--salt", "--keep-id", "5"], TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(2, code);
+        Assert.Contains("--salt needs a value", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Parse_EqualsForm_AllowsValueStartingWithDashes()
+    {
+        var args = CliArguments.Parse(["sanitize", "a", "b", "--salt=--weird"]);
+
+        Assert.Equal("--weird", args.Get("salt"));
+    }
+
+    [Fact]
+    public void Parse_NegativeNumberValue_IsAccepted()
+    {
+        var args = CliArguments.Parse(["run", "c", "--seed", "-1"]);
+
+        Assert.Equal(-1, args.GetInt("seed", 0));
+    }
+
+    [Fact]
+    public void KnownOptions_CoverEveryFlagInUsage()
+    {
+        string? command = null;
+        foreach (var line in Commands.Usage.Split('\n'))
+        {
+            var words = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words is ["tg-replay", var word, ..] && CliArguments.KnownOptions.ContainsKey(word))
+            {
+                command = word;
+            }
+
+            foreach (Match match in Regex.Matches(line, "--[a-z0-9-]+"))
+            {
+                var name = match.Value[2..];
+                Assert.NotNull(command);
+                Assert.Contains(name, CliArguments.KnownOptions[command]);
+            }
+        }
     }
 
     [Fact]

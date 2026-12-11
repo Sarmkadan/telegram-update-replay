@@ -10,6 +10,21 @@ internal sealed class CliArguments
     private readonly Dictionary<string, List<string>> _options = new(StringComparer.Ordinal);
     private readonly HashSet<string> _switches;
 
+    /// <summary>
+    /// Option names each command reads, without leading dashes; includes switches and <c>help</c>.
+    /// Commands missing from this table are not checked for unknown options.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, string[]> KnownOptions = new Dictionary<string, string[]>(StringComparer.Ordinal)
+    {
+        ["record"] = ["listen", "forward", "out", "api-upstream", "help"],
+        ["sanitize"] = ["salt", "salt-file", "keep-id", "no-text-scrub", "help"],
+        ["run"] =
+        [
+            "webhook", "expect", "save", "api-port", "token", "speed", "max-gap", "settle", "secret-token", "ignore",
+            "unordered", "chaos-duplicate", "chaos-reorder", "chaos-429", "retry-after", "seed", "help",
+        ],
+    };
+
     private CliArguments(HashSet<string> switches)
     {
         _switches = switches;
@@ -22,6 +37,12 @@ internal sealed class CliArguments
     public static CliArguments Parse(IReadOnlyList<string> args, params string[] switches)
     {
         var result = new CliArguments(new HashSet<string>(switches, StringComparer.Ordinal));
+        if (args.Any(arg => arg is "-h" or "--help"))
+        {
+            result.Command = "help";
+            return result;
+        }
+
         for (var i = 0; i < args.Count; i++)
         {
             var arg = args[i];
@@ -39,7 +60,7 @@ internal sealed class CliArguments
                 {
                     value = "true";
                 }
-                else if (i + 1 < args.Count)
+                else if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
                     value = args[++i];
                 }
@@ -56,6 +77,10 @@ internal sealed class CliArguments
 
                 list.Add(value);
             }
+            else if (arg.Length > 1 && arg[0] == '-' && char.IsLetter(arg[1]))
+            {
+                throw new UsageException($"Unknown option {arg}.");
+            }
             else if (result.Command is null)
             {
                 result.Command = arg;
@@ -66,7 +91,47 @@ internal sealed class CliArguments
             }
         }
 
+        if (result.Command is { } command && KnownOptions.TryGetValue(command, out var known))
+        {
+            foreach (var name in result._options.Keys)
+            {
+                if (!known.Contains(name, StringComparer.Ordinal))
+                {
+                    throw new UsageException($"Unknown option --{name} for '{command}'.{SuggestionFor(name, known)}");
+                }
+            }
+        }
+
         return result;
+    }
+
+    private static string SuggestionFor(string name, string[] known)
+    {
+        var best = known
+            .Select(candidate => (Name: candidate, Distance: EditDistance(name, candidate)))
+            .Where(candidate => candidate.Distance <= 2)
+            .OrderBy(candidate => candidate.Distance)
+            .FirstOrDefault();
+        return best.Name is null ? string.Empty : $" Did you mean --{best.Name}?";
+    }
+
+    private static int EditDistance(string a, string b)
+    {
+        var previous = Enumerable.Range(0, b.Length + 1).ToArray();
+        var current = new int[b.Length + 1];
+        for (var i = 1; i <= a.Length; i++)
+        {
+            current[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                current[j] = Math.Min(Math.Min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        return previous[b.Length];
     }
 
     public bool Has(string name) => _options.ContainsKey(name);
