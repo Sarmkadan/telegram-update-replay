@@ -51,26 +51,53 @@ public static class CorpusFile
             throw new FormatException($"Line {lineNumber}: expected a JSON object");
         }
 
-        var kindText = obj["kind"]?.GetValue<string>();
-        var kind = kindText switch
+        string? kindText = null;
+        if (obj["kind"] is { } kindNode)
         {
-            "update" => EntryKind.Update,
-            "call" => EntryKind.Call,
-            null when obj.ContainsKey("update_id") => EntryKind.Update,
-            _ => throw new FormatException($"Line {lineNumber}: unknown kind '{kindText}'"),
-        };
+            if (kindNode is not JsonValue kindValue || !kindValue.TryGetValue<string>(out kindText))
+            {
+                throw new FormatException($"Line {lineNumber}: 'kind' must be a string");
+            }
+        }
 
         // A bare Telegram update (as produced by curl dumps) is accepted as an update entry.
         if (kindText is null)
         {
-            return CorpusEntry.ForUpdate(obj, DateTimeOffset.UnixEpoch);
+            if (!obj.ContainsKey("update_id"))
+            {
+                throw new FormatException($"Line {lineNumber}: expected 'kind' or a bare update with 'update_id'");
+            }
+
+            return CorpusEntry.ForUpdate(obj, BareUpdateTimestamp(obj));
         }
 
-        var timestamp = DateTimeOffset.UnixEpoch;
-        if (obj["ts"] is JsonValue tsValue && tsValue.TryGetValue<string>(out var tsText)
-            && !DateTimeOffset.TryParse(tsText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out timestamp))
+        var kind = kindText switch
         {
-            throw new FormatException($"Line {lineNumber}: invalid timestamp '{tsText}'");
+            "update" => EntryKind.Update,
+            "call" => EntryKind.Call,
+            _ => throw new FormatException($"Line {lineNumber}: unknown kind '{kindText}'"),
+        };
+
+        DateTimeOffset? timestamp = null;
+        if (obj["ts"] is { } tsNode)
+        {
+            if (tsNode is JsonValue tsValue && tsValue.TryGetValue<string>(out var tsText))
+            {
+                if (!DateTimeOffset.TryParse(tsText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+                {
+                    throw new FormatException($"Line {lineNumber}: invalid timestamp '{tsText}'");
+                }
+
+                timestamp = parsed;
+            }
+            else if (TryUnixSeconds(tsNode, out var unixTs))
+            {
+                timestamp = unixTs;
+            }
+            else
+            {
+                throw new FormatException($"Line {lineNumber}: invalid timestamp");
+            }
         }
 
         if (obj["body"] is not JsonObject body)
@@ -78,7 +105,15 @@ public static class CorpusFile
             throw new FormatException($"Line {lineNumber}: missing 'body' object");
         }
 
-        var method = obj["method"]?.GetValue<string>();
+        string? method = null;
+        if (obj["method"] is { } methodNode)
+        {
+            if (methodNode is not JsonValue methodValue || !methodValue.TryGetValue<string>(out method))
+            {
+                throw new FormatException($"Line {lineNumber}: 'method' must be a string");
+            }
+        }
+
         if (kind == EntryKind.Call && string.IsNullOrEmpty(method))
         {
             throw new FormatException($"Line {lineNumber}: call entry without 'method'");
@@ -87,11 +122,50 @@ public static class CorpusFile
         return new CorpusEntry
         {
             Kind = kind,
-            Timestamp = timestamp,
+            Timestamp = timestamp ?? (kind == EntryKind.Update ? BareUpdateTimestamp(body) : DateTimeOffset.UnixEpoch),
             Method = method,
             Body = (JsonObject)body.DeepClone(),
             Response = obj["response"]?.DeepClone(),
         };
+    }
+
+    /// <summary>
+    /// Takes the timestamp of a Telegram update from the first integral <c>date</c> found under
+    /// message, edited_message, channel_post, edited_channel_post or callback_query.message; epoch if none.
+    /// </summary>
+    private static DateTimeOffset BareUpdateTimestamp(JsonObject update)
+    {
+        foreach (var key in new[] { "message", "edited_message", "channel_post", "edited_channel_post" })
+        {
+            if (update[key] is JsonObject item && TryUnixSeconds(item["date"], out var fromItem))
+            {
+                return fromItem;
+            }
+        }
+
+        if (update["callback_query"] is JsonObject query
+            && query["message"] is JsonObject queryMessage
+            && TryUnixSeconds(queryMessage["date"], out var fromQuery))
+        {
+            return fromQuery;
+        }
+
+        return DateTimeOffset.UnixEpoch;
+    }
+
+    /// <summary>Reads an integral JSON number as Unix seconds; false if it is not integral or outside the DateTimeOffset range.</summary>
+    private static bool TryUnixSeconds(JsonNode? node, out DateTimeOffset value)
+    {
+        value = default;
+        if (!CorpusEntry.TryGetInt64(node, out var seconds)
+            || seconds < DateTimeOffset.MinValue.ToUnixTimeSeconds()
+            || seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+        {
+            return false;
+        }
+
+        value = DateTimeOffset.FromUnixTimeSeconds(seconds);
+        return true;
     }
 
     /// <summary>Reads all entries from a reader, skipping blank lines and lines starting with '#'.</summary>

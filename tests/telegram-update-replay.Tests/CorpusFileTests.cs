@@ -45,10 +45,47 @@ public class CorpusFileTests
     [InlineData("{\"kind\":\"call\",\"body\":{}}")]
     [InlineData("{\"kind\":\"weird\",\"body\":{}}")]
     [InlineData("{\"kind\":\"update\"}")]
+    [InlineData("{\"kind\":1,\"body\":{}}")]
+    [InlineData("{\"kind\":{},\"body\":{}}")]
+    [InlineData("{\"kind\":\"call\",\"method\":5,\"body\":{}}")]
+    [InlineData("{\"foo\":1}")]
+    [InlineData("{\"kind\":\"update\",\"ts\":true,\"body\":{}}")]
     public void Read_MalformedLine_ThrowsWithLineNumber(string line)
     {
         var ex = Assert.Throws<FormatException>(() => CorpusFile.Read(new StringReader("\n" + line)));
         Assert.StartsWith("Line 2", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FromJsonLine_NumericTs_IsUnixSeconds()
+    {
+        var entry = CorpusFile.FromJsonLine("{\"kind\":\"update\",\"ts\":1700000000,\"body\":{\"update_id\":1}}");
+
+        Assert.Equal(1700000000, entry.Timestamp.ToUnixTimeSeconds());
+    }
+
+    [Fact]
+    public void FromJsonLine_BareUpdate_TakesTimestampFromMessageDate()
+    {
+        var entry = CorpusFile.FromJsonLine("{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1700000100,\"chat\":{\"id\":1}}}");
+
+        Assert.Equal(1700000100, entry.Timestamp.ToUnixTimeSeconds());
+    }
+
+    [Fact]
+    public void FromJsonLine_BareUpdateWithoutDate_UsesUnixEpoch()
+    {
+        var entry = CorpusFile.FromJsonLine("{\"update_id\":1,\"message\":{\"message_id\":1,\"chat\":{\"id\":1}}}");
+
+        Assert.Equal(DateTimeOffset.UnixEpoch, entry.Timestamp);
+    }
+
+    [Fact]
+    public void FromJsonLine_UpdateWithoutTs_FallsBackToMessageDate()
+    {
+        var entry = CorpusFile.FromJsonLine("{\"kind\":\"update\",\"body\":{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1700000200,\"chat\":{\"id\":1}}}}");
+
+        Assert.Equal(1700000200, entry.Timestamp.ToUnixTimeSeconds());
     }
 
     [Fact]
