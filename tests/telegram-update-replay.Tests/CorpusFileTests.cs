@@ -100,4 +100,99 @@ public class CorpusFileTests
         var read = CorpusFile.Read(new StringReader(sw.ToString()));
         Assert.Equal(200, read.Select(e => e.UpdateId).Distinct().Count());
     }
+
+    [Fact]
+    public void OpenFile_ExistingFileWithoutTrailingNewline_StartsOnNewLine()
+    {
+        var dir = NewTempDirectory();
+        try
+        {
+            var path = Path.Combine(dir, "corpus.jsonl");
+            File.WriteAllText(path, "{\"kind\":\"update\",\"ts\":\"2026-12-01T10:00:00+00:00\",\"bo");
+
+            using (var writer = CorpusWriter.OpenFile(path))
+            {
+                writer.Append(TestData.Update(7, "x"));
+            }
+
+            var lines = File.ReadAllLines(path);
+            Assert.Equal(2, lines.Length);
+            Assert.Equal(7, CorpusFile.FromJsonLine(lines[1]).UpdateId);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OpenFile_ExistingFileEndingWithNewline_AddsNoBlankLine()
+    {
+        var dir = NewTempDirectory();
+        try
+        {
+            var path = Path.Combine(dir, "corpus.jsonl");
+            File.WriteAllText(path, CorpusFile.ToJsonLine(TestData.Update(1, "a")) + "\n");
+
+            using (var writer = CorpusWriter.OpenFile(path))
+            {
+                writer.Append(TestData.Update(2, "b"));
+            }
+
+            Assert.Equal(2, File.ReadAllLines(path).Length);
+            Assert.Equal(2, CorpusFile.ReadFile(path).Count);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OpenFile_NewFile_HasNoLeadingNewline()
+    {
+        var dir = NewTempDirectory();
+        try
+        {
+            var path = Path.Combine(dir, "corpus.jsonl");
+
+            using (var writer = CorpusWriter.OpenFile(path))
+            {
+                writer.Append(TestData.Update(1, "a"));
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            Assert.Equal((byte)'{', bytes[0]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Dispose_Twice_DoesNotThrow()
+    {
+        var dir = NewTempDirectory();
+        try
+        {
+            var writer = CorpusWriter.OpenFile(Path.Combine(dir, "corpus.jsonl"));
+
+            writer.Dispose();
+            var ex = Record.Exception(writer.Dispose);
+
+            Assert.Null(ex);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static string NewTempDirectory()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "corpus-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
 }

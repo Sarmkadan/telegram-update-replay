@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -224,6 +225,7 @@ public sealed class CorpusWriter : IDisposable
     private readonly bool _ownsWriter;
     private readonly Lock _gate = new();
     private int _count;
+    private bool _disposed;
 
     /// <summary>Creates a writer over an existing <see cref="TextWriter"/>.</summary>
     public CorpusWriter(TextWriter writer, bool ownsWriter = false)
@@ -232,8 +234,40 @@ public sealed class CorpusWriter : IDisposable
         _ownsWriter = ownsWriter;
     }
 
-    /// <summary>Opens a file for appending.</summary>
-    public static CorpusWriter OpenFile(string path) => new(new StreamWriter(path, append: true), ownsWriter: true);
+    /// <summary>
+    /// Opens a file for appending. If the existing file does not end with '\n' (a torn last line from an
+    /// interrupted run), a '\n' is written first so the next entry starts on its own line.
+    /// </summary>
+    public static CorpusWriter OpenFile(string path)
+    {
+        var startsOnNewLine = EndsWithPartialLine(path);
+        var writer = new StreamWriter(path, append: true, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        if (startsOnNewLine)
+        {
+            writer.Write('\n');
+            writer.Flush();
+        }
+
+        return new CorpusWriter(writer, ownsWriter: true);
+    }
+
+    /// <summary>True when the file exists, is non-empty and its last byte is not '\n'.</summary>
+    private static bool EndsWithPartialLine(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (stream.Length == 0)
+        {
+            return false;
+        }
+
+        stream.Seek(-1, SeekOrigin.End);
+        return stream.ReadByte() != '\n';
+    }
 
     /// <summary>Gets the number of entries written so far.</summary>
     public int Count => Volatile.Read(ref _count);
@@ -254,9 +288,19 @@ public sealed class CorpusWriter : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_ownsWriter)
+        lock (_gate)
         {
-            _writer.Dispose();
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_ownsWriter)
+            {
+                _writer.Flush();
+                _writer.Dispose();
+            }
         }
     }
 }
