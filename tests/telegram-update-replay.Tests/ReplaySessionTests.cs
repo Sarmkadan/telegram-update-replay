@@ -253,6 +253,170 @@ public class ReplaySessionTests
         Assert.False(result.Drained);
     }
 
+    [Fact]
+    public async Task Webhook_Timeout_IsReportedAndRunContinues()
+    {
+        var options = WebhookOptions();
+        options.WebhookTimeout = TimeSpan.FromMilliseconds(100);
+        var requests = 0;
+        using var bot = new LambdaHandler(async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref requests) == 1)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+        var started = DateTime.UtcNow;
+
+        var result = await new ReplaySession(new BotApiSimulator(), options, bot).RunAsync([TestData.Update(1, "a"), TestData.Update(2, "b")]);
+
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(3));
+        Assert.Equal(0, result.Deliveries[0].StatusCode);
+        Assert.StartsWith("timeout:", result.Deliveries[0].Error);
+        Assert.Equal(200, result.Deliveries[1].StatusCode);
+        Assert.Equal(1, result.FailedDeliveries);
+    }
+
+    [Fact]
+    public async Task Webhook_TransportError_IsReportedWithMessage()
+    {
+        using var bot = new LambdaHandler((_, _) => throw new HttpRequestException("connection refused"));
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        var failed = Assert.Single(result.Deliveries);
+        Assert.Equal(0, failed.StatusCode);
+        Assert.Contains("connection refused", failed.Error);
+    }
+
+    [Fact]
+    public async Task Webhook_CallerCancellation_Propagates()
+    {
+        using var bot = new LambdaHandler(async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")], cts.Token));
+    }
+
+    [Fact]
+    public async Task Webhook_NonJsonBody_RecordsNoCall()
+    {
+        using var bot = new LambdaHandler((_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("OK") }));
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.Empty(result.Calls);
+        Assert.Equal(0, result.FailedDeliveries);
+    }
+
+    [Fact]
+    public async Task Webhook_InlineReplyOnErrorStatus_IsNotRecorded()
+    {
+        using var bot = new LambdaHandler((_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("""{"method":"sendMessage","chat_id":42,"text":"x"}"""),
+        }));
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.Empty(result.Calls);
+        Assert.Equal(1, result.FailedDeliveries);
+    }
+
+    [Fact]
+    public async Task Webhook_InvalidInlineReply_IsRecordedAsFailedCall()
+    {
+        using var bot = new LambdaHandler((_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"method":"sendMessage","text":"x"}"""),
+        }));
+
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        var call = Assert.Single(result.Calls);
+        Assert.True(call.Inline);
+        Assert.Equal(400, call.StatusCode);
+        Assert.False(call.Succeeded);
+    }
+
+    [Fact]
+    public async Task Webhook_InlineReply_IsNeverRateLimited()
+    {
+        var sim = new BotApiSimulator(new FakeBotApiOptions { RateLimitEveryN = 1 });
+        using var bot = new LambdaHandler((_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"method":"sendMessage","chat_id":42,"text":"x"}"""),
+        }));
+
+        var result = await new ReplaySession(sim, WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        var call = Assert.Single(result.Calls);
+        Assert.True(call.Inline);
+        Assert.Equal(200, call.StatusCode);
+    }
+
+    [Fact]
+    public async Task Run_ExcludesCallsMadeBeforeTheSession()
+    {
+        await using var api = await FakeBotApi.StartAsync();
+        using var bot = new EchoBotHandler(api);
+        api.Simulator.Handle("getMe", []);
+
+        var result = await new ReplaySession(api.Simulator, WebhookOptions(), bot).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.Equal(2, api.Simulator.Calls.Count);
+        var call = Assert.Single(result.Calls);
+        Assert.Equal("sendMessage", call.Method);
+    }
+
+    [Fact]
+    public async Task Run_UpdatesWithoutUpdateId_GetSequentialIds()
+    {
+        var bodies = new List<JsonObject>();
+        using var bot = new LambdaHandler(async (request, ct) =>
+        {
+            bodies.Add(JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject());
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+        var bare = new JsonObject { ["message"] = TestData.TextUpdate(0, 42, "b")["message"]!.DeepClone() };
+        var corpus = new[] { TestData.Update(10, "a"), CorpusEntry.ForUpdate(bare, DateTimeOffset.UnixEpoch) };
+
+        await new ReplaySession(new BotApiSimulator(), WebhookOptions(), bot).RunAsync(corpus);
+
+        Assert.Equal(2, bodies.Count);
+        Assert.Equal(11, bodies[1]["update_id"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task Run_EmptyCorpus_ReturnsEmptyResult()
+    {
+        var result = await new ReplaySession(new BotApiSimulator(), WebhookOptions(), new LambdaHandler((_, _) => throw new InvalidOperationException("unexpected POST")))
+            .RunAsync([TestData.Call("sendMessage", [])]);
+
+        Assert.Empty(result.Deliveries);
+        Assert.Empty(result.Calls);
+        Assert.True(result.Drained);
+    }
+
+    [Fact]
+    public async Task LongPoll_NoBot_DrainTimeoutReportsNotDrained()
+    {
+        var replay = new ReplayOptions { Mode = DeliveryMode.LongPoll, SettleTime = TimeSpan.Zero, DrainTimeout = TimeSpan.FromMilliseconds(200) };
+
+        var result = await new ReplaySession(new BotApiSimulator(), replay).RunAsync([TestData.Update(1, "a")]);
+
+        Assert.False(result.Drained);
+        var delivery = Assert.Single(result.Deliveries);
+        Assert.Equal(200, delivery.StatusCode);
+    }
+
     private static async Task RunPollingBotAsync(FakeBotApi api, CancellationToken cancellationToken)
     {
         using var client = new HttpClient();
@@ -283,6 +447,12 @@ public class ReplaySessionTests
         {
             // Test finished.
         }
+    }
+
+    private sealed class LambdaHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> f) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            f(request, cancellationToken);
     }
 
     private sealed class DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
